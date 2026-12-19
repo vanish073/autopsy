@@ -1,0 +1,140 @@
+# Bugs and issues
+
+Every problem found while building Autopsy, including environment problems and
+our own mistakes. An entry stays here after it is fixed: what broke, and how we
+found out, is part of the record.
+
+**Status:** `open` · `mitigated` (worked around, cause not fully gone) · `fixed` · `accepted` (understood, left as is on purpose)
+
+**Kind:** `env` (machine or OS) · `tool` (third-party tooling) · `ours` (our code or our reasoning)
+
+| ID | Title | Kind | Status | Found |
+|----|-------|------|--------|-------|
+| B1 | Ubuntu's `bpftool` and `perf` refuse to run on the WSL kernel | tool | fixed | 2026-11-12, Shift 0 |
+| B2 | `sudo` cannot ask for a password without a terminal | tool | accepted | 2026-11-12, Shift 0 |
+| B3 | Two time-sync programs fight over the clock; `CLOCK_MONOTONIC` runs up to 10% off | env | mitigated | 2026-11-12, Shift 1 |
+| B4 | The first clock guard could pass by luck | ours | fixed | 2026-12-14, Shift 1 |
+| B5 | Wrong diagnosis: blamed `systemd-timesyncd` for the 30 s clock steps | ours | fixed | 2026-12-14, Shift 1 |
+| B6 | `pattern contend` can report blocked time slightly below zero | ours | accepted | 2026-12-14, Shift 1 |
+| B7 | An edit put raw line breaks inside a C++ string literal | ours | fixed | 2026-11-12, Shift 1 |
+| B8 | Other work on the machine distorts measurements | env | open | 2026-12-17, Shift 0 |
+| B9 | Build broke after a `linux-tools` update, and the old program ran instead | ours | fixed | 2026-12-19, Shift 0 |
+| B10 | `switchcount` blamed missing root when the verifier rejected it | ours | fixed | 2026-12-19, Shift 0 |
+| B11 | `pattern solo` takes about 1.3% longer than the arithmetic says | env | accepted | 2026-12-19, Shift 1 |
+| B12 | Thread ids in kernel events are not the ids seen inside WSL | env | open | 2026-12-19, Shift 1 |
+| B13 | `perf sched latency` does not know the "preempted" state this kernel reports | tool | mitigated | 2026-12-19, Shift 1 |
+| B14 | Events and schedstat split the CPU between two threads slightly differently | ours | open | 2026-12-19, Shift 1 |
+
+---
+
+## B1 — Ubuntu's `bpftool` and `perf` refuse to run on the WSL kernel
+
+- **Symptom:** `bpftool version` prints `WARNING: bpftool not found for kernel 6.6.87.2-microsoft` and exits. Same for `perf`.
+- **Cause:** `/usr/sbin/bpftool` and `/usr/bin/perf` are Ubuntu wrapper scripts that look for a binary matching the running kernel's version. WSL's kernel is Microsoft's, so no Ubuntu package matches.
+- **Fix:** the real binaries work. They live in `/usr/lib/linux-tools-<version>/` (here `6.8.0-149`). `CMakeLists.txt` searches there before `PATH`.
+- **Follow-up:** the fix was incomplete. It broke at the next `linux-tools` update; see B9.
+
+## B2 — `sudo` cannot ask for a password without a terminal
+
+- **Symptom:** `sudo apt install ...` started by another program fails with `sudo: a terminal is required to read the password`.
+- **Cause:** such commands have no terminal attached, so sudo has nowhere to ask.
+- **Workaround:** every root command is run by you in a separate WSL terminal.
+
+## B3 — Two time-sync programs fight over the clock
+
+- **Symptom:** in `pattern contend`, two threads sharing one core each "used" 2000 ms of CPU in 3600 ms of wall time, which is impossible. `clockcheck` later showed `CLOCK_MONOTONIC` running between −10% and +4% against `CLOCK_MONOTONIC_RAW`.
+- **Why it matters:** every Autopsy timestamp (`bpf_ktime_get_ns`) comes from the adjusted clock, while schedstat, thread CPU time and `cpu.stat` come from the raw clock. Comparing the two would have put an error of up to 10% into every accuracy number, with no bug in the code to find.
+- **Cause (best reading, not proven):** one program stepped the clock forward every ~30 s, and another rewrote the kernel's tick and frequency every 4–8 s to pull it back. Windows time was 0.5–3.5 s off internet time, so neither ever won. All WSL distros share one kernel, so neither program was visible from Ubuntu.
+- **What was tried:**
+  1. Disabled `systemd-timesyncd` (2026-12-14 06:55). The fight carried on and came and went: quiet spells of 40–150 s, then flare-ups to +7700 ppm.
+  2. Tried to test Docker Desktop. "Quit" from the tray left all its processes and its `docker-desktop` distro running, so the test never happened.
+  3. WSL restarted (after 2026-12-14 07:00; the exact time is unknown, because `uptime -s` drifts when Windows sleeps) with `systemd-timesyncd` still disabled. On 2026-12-16 a 60 s and then a 300 s check passed (worst +1415 ppm, tick 9998–10014, steps under 20 ms) **with Docker running**. So Docker alone does not cause it.
+- **Mitigation, in place:**
+  - `systemd-timesyncd` stays disabled. Undo with `sudo systemctl enable --now systemd-timesyncd`.
+  - Every measurement checks skew over its own span and rejects itself if the skew is over 2000 ppm (`common/clock_skew.hpp`).
+  - `build/clockcheck 300` is the preflight before any long benchmark.
+- **Reopen if:** `clockcheck` fails again, or any run prints `INVALID` or `refusing to run`.
+- **Full evidence:** `docs/DESIGN.md` §2.1.
+
+## B4 — The first clock guard could pass by luck
+
+- **Symptom:** none observed. Found by reading the `adjtimex` log: the tick flipped between ~10003 and ~9500 every ~4 s.
+- **Cause:** the guard measured skew for 200 ms, or 1 s in `clockcheck`, before the measurement started. If that window landed in a quiet moment it passed, and a measurement taken during the bad phase that followed was trusted.
+- **Fix:** `pattern` reads a `ClockPair` when the run starts and another when it ends, and marks the run `INVALID` (exit 3) if the skew between them is over the limit. `clockcheck` now checks every one-second window for 40 s by default, which covers both the 4 s and the 30 s cycles.
+- **Not yet exercised:** the `INVALID` exit path itself. The quick check before a run has always caught the skew first.
+- **Lesson:** a check before a measurement says nothing about the measurement. Check across the measurement itself.
+
+## B5 — Wrong diagnosis: blamed `systemd-timesyncd` for the clock steps
+
+- **What happened:** `docs/DESIGN.md` said "Confirmed" that `systemd-timesyncd` caused the ~30 s steps, because its 32 s poll matched the cadence. After it was disabled, the steps carried on at the same cadence.
+- **Fix:** `docs/DESIGN.md` §2.1 now marks the claim as disproved.
+- **Lesson:** a matching rhythm is a correlation. "Confirmed" needs the test that removes the suspect and watches the symptom.
+
+## B6 — `pattern contend` can report blocked time slightly below zero
+
+- **Symptom:** one thread shows `blocked_ms` around −0.2 to −2.7 ms, with a clean clock.
+- **Cause:** a flaw in how `pattern` measures. A thread stamps its end time, then still has to run a few instructions to go to sleep. In contend mode it can be preempted in between and wait up to one timeslice on the run queue. Schedstat counts that wait as runnable, but it falls outside the wall-time window, so the leftover "blocked" comes out negative.
+- **Size:** under 0.1% of a 4000 ms run, well inside the 1% target.
+- **Decision:** accepted, with a comment at the calculation in `testbed/targets/pattern.cpp`. Worth remembering for Shift 4: Autopsy measures the same intervals from events and should not show this error.
+
+## B7 — An edit put raw line breaks inside a C++ string literal
+
+- **Symptom:** build error `missing terminating " character` in `pattern.cpp`.
+- **Cause:** a scripted edit wrote `\n` as real line breaks inside a string.
+- **Fix:** replaced them with `\n` escapes. The compiler caught it before anything ran.
+- **Lesson:** rebuild after every edit, and read the warnings.
+
+## B8 — Other work on the machine distorts measurements
+
+- **Symptom:** while checking Shift 0's results, CPU 2 was 100% busy and CPUs 1 and 7 were partly busy, with no Autopsy code running. The cause was other projects: a `winnow_edge` video replay using about two cores, and a Java process running on CPU 2.
+- **Why it matters:** `pattern` pins its threads to CPU 2 by default. Another process sharing that core adds runnable time that the predictions do not include, and from the outside it looks like a measuring error. Later, the overhead benchmarks (Shift 13) would be skewed the same way.
+- **Rule:** before measuring, check that the machine is quiet: `ps -eo pid,psr,pcpu,comm --sort=-pcpu | head`. Run measurements when other heavy work is finished, or give `pattern` a core that is idle (`./build/pattern solo 5`).
+- **Status:** open. To be built in properly once the testbed exists: record per-CPU load before and after each benchmark, and reject runs where the target's cores were busy with anything else.
+
+## B9 — Build broke after a `linux-tools` update, and the old program ran instead
+
+- **Symptom:** `cmake --build build` failed with `/usr/lib/linux-tools-6.8.0-149/bpftool: not found`. The next command then ran `switchcount` normally, although its source had just been broken on purpose.
+- **Cause, two parts:**
+  1. Ubuntu updated `linux-tools` (now `6.8.0-155`) and removed the old directory. CMake's `find_program` had cached the old full path and never looked again. B1 claimed a fresh configure would pick up the new one; that was wrong, because the cache survives a reconfigure.
+  2. The instructions listed build and run as separate lines, so the run went ahead after the build failed and used the old binary.
+- **Fix:** `CMakeLists.txt` no longer caches the path. Every build re-checks which `linux-tools` directories exist and reconfigures if they changed. Tested in a scratch copy by renaming the tools directory between two builds.
+- **Lesson:** join build and run with `&&`. A stale binary gives believable output for code that was never run.
+
+## B10 — `switchcount` blamed missing root when the verifier rejected it
+
+- **Symptom:** run with sudo, a program the verifier refused ended with `open/load failed: Permission denied (are you root?)`.
+- **Cause:** the "are you root?" hint was printed for every load error. The kernel reports missing privileges as `EPERM` and a verifier rejection as `EACCES`, and both read like a permissions problem.
+- **Fix:** `warmup/switchcount.cpp` now gives a different hint for each. The non-root case is tested; the verifier case has not been re-run.
+
+## B11 — `pattern solo` takes about 1.3% longer than the arithmetic says
+
+- **Symptom:** 100 × (10 ms CPU + 20 ms sleep) should be 3000 ms. Four runs gave 3034–3040 ms: on CPU about 1007 ms, blocked 2023–2032 ms. Blocked is up to 1.6% over, outside Shift 1's 1% target.
+- **Cause (measured by timing each burn and sleep separately, three runs):**
+  - `nanosleep` promises *at least* the time asked for. Each 20 ms sleep ran long, typically by 0.2 ms, adding 29–59 ms over 100 sleeps.
+  - Entering and leaving each sleep costs CPU time, about 5.5 ms over the run. Burns overshot by another 2–10 ms.
+- **Decision:** accepted. The simple arithmetic was too simple; the kernel's numbers are explained. Shift 4 compares Autopsy with schedstat on the same run, so this does not affect that check.
+- **Watch for:** Shift 6 injects delays with sleeps. Ground truth must be the delay the server *measured*, never the delay it asked for.
+
+## B12 — Thread ids in kernel events are not the ids seen inside WSL
+
+- **Symptom:** the first root run of `tools/perf_check.sh contend` recorded 1.6 million events, then printed perf's table header and no rows for `pattern`.
+- **Cause:** WSL runs Ubuntu in its own PID namespace (`readlink /proc/self/ns/pid` gives `4026532219`; the kernel's first one is `4026531836`). The same thread has one id inside Ubuntu and another, global id in the kernel. Scheduler events carry the global id, while perf's name records carry the inside id, so perf cannot put a name to the rows. My script kept only rows named `pattern:`, so it dropped them. The namespace is confirmed; the row names are inferred, because the recording had been deleted.
+- **Fix in the script:** `tools/sched_summary.py` picks threads by the command name stored inside each event, never by id.
+- **Still open, for Shift 2:** Autopsy's own filter would hit the same trap. A probe told to watch the pid shown by `ps` would match nothing, or the wrong process. See DESIGN.md section 4.2.
+- **Lesson:** a filter that hides everything it does not recognise should say that it did. The new script fails loudly if it finds no matching events.
+
+## B13 — `perf sched latency` does not know the "preempted" state this kernel reports
+
+- **Symptom:** none seen yet; found while reading into B12.
+- **Cause:** kernel 6.6 marks a thread that lost the CPU while still wanting it with state value 256. This perf (6.8.12) looks states up in the fixed table `RSDTtZXxKWP`, which has no such entry, so it should fail to count that thread as waiting. In `contend`, nearly all the waiting is of this kind.
+- **Fix:** perf is now only a recorder. `tools/sched_summary.py` does the adding up and ignores the state value: no wakeup while off the CPU means the thread never slept, so it was runnable. Tested on hand-made events.
+- **Lesson:** a second witness can be wrong too. Know how it gets its number before trusting it.
+
+## B14 — Events and schedstat split the CPU between two threads slightly differently
+
+- **Symptom:** in `perf_check.sh contend`, the events give one thread 2.9 ms more CPU than schedstat does, and the other 2.4 ms less. Runnable time moves the opposite way by about as much. Added over both threads, CPU time agrees within 0.5 ms (4000.59 against 4000.08).
+- **Size:** at most 0.15%, inside the 1% target.
+- **Cause:** not known. One run only, so it is not known whether it repeats.
+- **Why it is kept:** Autopsy will also time threads from events, so Shift 4 may see the same gap. If it grows with the number of switches, it will matter for targets that switch often.
+
+The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. They are harmless: perf is saying that one output column exists only for tracepoints, which are the only events recorded.

@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.20)
+project(autopsy C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+add_compile_options(-Wall -Wextra)
+
+# ---- tools -----------------------------------------------------------------
+# /usr/sbin/bpftool is an Ubuntu wrapper that refuses to run on the WSL kernel.
+# The real binary lives under /usr/lib/linux-tools-<version>/, so look there
+# first and only fall back to PATH.
+#
+# That directory is renamed by every linux-tools update, so its path must not be
+# remembered between builds (find_program would cache it). CONFIGURE_DEPENDS
+# makes every build re-check the list and reconfigure if it changed.
+unset(BPFTOOL CACHE)
+file(GLOB BPFTOOL_CANDIDATES CONFIGURE_DEPENDS /usr/lib/linux-tools-*/bpftool)
+if(BPFTOOL_CANDIDATES)
+  list(SORT BPFTOOL_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
+  list(GET BPFTOOL_CANDIDATES 0 BPFTOOL)
+else()
+  find_program(BPFTOOL bpftool REQUIRED)
+endif()
+find_program(CLANG clang REQUIRED)
+find_program(LLVM_STRIP llvm-strip REQUIRED)
+message(STATUS "bpftool: ${BPFTOOL}")
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf)
+
+# ---- vmlinux.h -------------------------------------------------------------
+# Every kernel type (task_struct, ...) as one C header, generated from the BTF
+# of the kernel that is running right now. It is a build product, not source.
+set(GEN_DIR ${CMAKE_BINARY_DIR}/gen)
+file(MAKE_DIRECTORY ${GEN_DIR})
+add_custom_command(
+  OUTPUT ${GEN_DIR}/vmlinux.h
+  COMMAND ${BPFTOOL} btf dump file /sys/kernel/btf/vmlinux format c > ${GEN_DIR}/vmlinux.h
+  COMMENT "Generating vmlinux.h from the running kernel's BTF"
+  VERBATIM)
+
+# ---- bpf_object(<name> <source.bpf.c>) --------------------------------------
+# 1. clang compiles the C file to BPF bytecode   -> <name>.bpf.o
+# 2. bpftool wraps that bytecode in a C header   -> <name>.skel.h  (the skeleton)
+# The result is an INTERFACE library: link it and you can #include "<name>.skel.h".
+function(bpf_object name source)
+  set(obj  ${GEN_DIR}/${name}.bpf.o)
+  set(skel ${GEN_DIR}/${name}.skel.h)
+  add_custom_command(
+    OUTPUT ${obj}
+    COMMAND ${CLANG} -g -O2 -target bpf -D__TARGET_ARCH_x86 -Wall
+            -I${GEN_DIR} -I${CMAKE_SOURCE_DIR}/bpf
+            -c ${CMAKE_SOURCE_DIR}/${source} -o ${obj}
+    # -g is needed so clang emits BTF, but it also emits DWARF debug info,
+    # which nothing uses. Strip the DWARF, keep the BTF.
+    COMMAND ${LLVM_STRIP} -g ${obj}
+    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${GEN_DIR}/vmlinux.h
+    COMMENT "Compiling BPF program ${source}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT ${skel}
+    COMMAND ${BPFTOOL} gen skeleton ${obj} name ${name} > ${skel}
+    DEPENDS ${obj}
+    COMMENT "Generating skeleton ${name}.skel.h"
+    VERBATIM)
+  add_custom_target(${name}_skel_gen DEPENDS ${skel})
+  add_library(${name}_skel INTERFACE)
+  add_dependencies(${name}_skel ${name}_skel_gen)
+  target_include_directories(${name}_skel INTERFACE ${GEN_DIR})
+  target_link_libraries(${name}_skel INTERFACE PkgConfig::LIBBPF)
+endfunction()
+
+# ---- Shift 0: warm-up ------------------------------------------------------
+bpf_object(switchcount warmup/switchcount.bpf.c)
+add_executable(switchcount warmup/switchcount.cpp)
+target_link_libraries(switchcount PRIVATE switchcount_skel)
+
+# ---- Shift 1: a target with predictable scheduling -------------------------
+find_package(Threads REQUIRED)
+add_executable(pattern testbed/targets/pattern.cpp)
+target_include_directories(pattern PRIVATE common)
+target_link_libraries(pattern PRIVATE Threads::Threads)
+
+# Preflight used by every measurement: do the kernel's timebases agree?
+add_executable(clockcheck tools/clockcheck.cpp)
+target_include_directories(clockcheck PRIVATE common)
