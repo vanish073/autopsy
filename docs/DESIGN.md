@@ -176,9 +176,13 @@ the target.
 Signature on this kernel: `(bool preempt, task_struct *prev, task_struct *next,
 unsigned int prev_state)`.
 
-- `preempt == true` or `prev_state == 0` → `prev` was kicked off and still
-  wants to run: **RUNNABLE**.
+- `prev->on_rq != 0` → `prev` is still on the run queue: **RUNNABLE**.
 - otherwise → `prev` gave up the CPU to wait for something: **BLOCKED**.
+
+  `prev_state` alone is not enough: a thread about to sleep with a signal
+  waiting keeps running, yet `prev_state` still says "sleeping". (Kernel 6.6;
+  6.12 changed when a sleeper leaves the run queue, so recheck there.)
+
 - `next` becomes **RUNNING**.
 
 One event describes both threads, so one switch costs one ring-buffer record.
@@ -190,10 +194,11 @@ That is the blame for run-queue waits, and it costs nothing extra.
 `task->pid` and `task->tgid` in a probe are global ids, different from those
 shown by `ps` and `/proc`. Rule: events and ledgers use the global id, which is
 unique across the machine. The process filter takes the id the user typed and
-translates it. `bpf_get_ns_current_pid_tgid()` does this for the current task
-only; for another task (the next thread, a woken thread) read the id from
-`task->group_leader->thread_pid->numbers[level]`. Thread ids shown next to
-`schedstat` need the same translation. **verify in Shift 2**
+translates it once, when the target calls exec: `bpf_get_ns_current_pid_tgid()`
+only works for the current task, and at that moment the target is the current
+task. After that the filter is one integer comparison. `EV_EXEC` and `EV_NEW`
+also carry the thread's inner id (`thread_pid->numbers[level]`), so output can
+show the ids that `ps` and `schedstat` use. Verified in Shift 2.
 
 ### 4.3 Why a thread blocked: read it at block time
 
@@ -219,7 +224,9 @@ out, which would scramble event order.
 So: `sched_waking` writes `{waker tid, waker's syscall}` into a map keyed by
 the sleeper's tid. `sched_wakeup` reads that entry, deletes it, and emits a
 single WAKEUP event carrying both the correct waker and a timestamp that is
-always after the sleeper's switch-out. **verify** in Shift 8.
+always after the sleeper's switch-out. **verify** in Shift 8. Open problem: if
+an interrupt does the waking, the "current thread" is a bystander (bugs.md,
+B15).
 
 ### 4.5 Transport and loss
 

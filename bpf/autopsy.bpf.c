@@ -1,0 +1,208 @@
+// Autopsy's kernel side. Shift 2: the scheduler probes.
+//
+// Every probe here runs for EVERY thread on the machine, so each one first
+// asks "is this my target?" and returns at once if not.
+
+#include "vmlinux.h"
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+#include "events.h"
+
+// ---- settings written by the collector before the program is loaded --------
+// `const volatile` puts them in read-only memory: the verifier treats them as
+// constants, and nothing can change them afterwards.
+const volatile __u32 wanted_tgid;  // the target's process id, as seen in WSL
+const volatile __u64 pidns_dev;    // which PID namespace that id belongs to
+const volatile __u64 pidns_ino;
+
+// ---- state -----------------------------------------------------------------
+__u32 target_tgid;  // the same process, as a global id. 0 until it starts.
+__u64 dropped;      // events lost because the ring buffer was full
+
+// The ring buffer: one queue shared by all CPUs, read in order by the collector.
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 4 * 1024 * 1024);  // bytes; a power of two
+} events SEC(".maps");
+
+// Sleeping thread -> who is waking it. Filled by sched_waking, emptied by
+// sched_wakeup a moment later.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct autopsy_task);
+} wakers SEC(".maps");
+
+// ---- helpers ---------------------------------------------------------------
+static __always_inline bool is_target(struct task_struct *task)
+{
+	// The idle threads have tgid 0, so "not started yet" must not match 0.
+	return target_tgid && task->tgid == target_tgid;
+}
+
+static __always_inline void describe(struct autopsy_task *out, struct task_struct *task)
+{
+	out->tid = task->pid;  // the kernel calls a thread id "pid"
+	out->tgid = task->tgid;
+	bpf_probe_read_kernel_str(out->comm, sizeof(out->comm), task->comm);
+}
+
+// The thread's id in its own PID namespace, which is what programs inside WSL
+// see. numbers[0] is the global id; the last entry is the innermost one.
+static __always_inline __u32 inner_tid(struct task_struct *task)
+{
+	struct pid *pid = BPF_CORE_READ(task, thread_pid);
+	unsigned int level = BPF_CORE_READ(pid, level);
+	struct upid upid = {};
+
+	bpf_core_read(&upid, sizeof(upid), &pid->numbers[level]);
+	return upid.nr;
+}
+
+// Reserve a record in the ring buffer. Every reserved record must be submitted;
+// the verifier refuses a program that could forget one.
+static __always_inline struct autopsy_event *new_event(__u32 type)
+{
+	struct autopsy_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (!e) {
+		__sync_fetch_and_add(&dropped, 1);
+		return NULL;
+	}
+	// Reserved memory holds leftovers from older records.
+	__builtin_memset(e, 0, sizeof(*e));
+	e->time_ns = bpf_ktime_get_ns();
+	e->type = type;
+	e->cpu = bpf_get_smp_processor_id();
+	return e;
+}
+
+// ---- probes ----------------------------------------------------------------
+
+// The target program starts. This runs in the target's own context, the one
+// place where the kernel can translate the id we were given into a global one.
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(on_exec, struct task_struct *task, pid_t old_pid, struct linux_binprm *bprm)
+{
+	struct bpf_pidns_info ns = {};
+	struct autopsy_event *e;
+
+	if (target_tgid)
+		return 0;  // already found
+	// Fails for a process in another namespace, which cannot be the target.
+	if (bpf_get_ns_current_pid_tgid(pidns_dev, pidns_ino, &ns, sizeof(ns)))
+		return 0;
+	if (ns.tgid != wanted_tgid)
+		return 0;
+	target_tgid = task->tgid;
+
+	e = new_event(EV_EXEC);
+	if (!e)
+		return 0;
+	describe(&e->task, task);
+	e->inner_tid = ns.pid;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+SEC("tp_btf/sched_wakeup_new")
+int BPF_PROG(on_wakeup_new, struct task_struct *task)
+{
+	struct autopsy_event *e;
+
+	if (!is_target(task))
+		return 0;
+	e = new_event(EV_NEW);
+	if (!e)
+		return 0;
+	describe(&e->task, task);
+	describe(&e->other, bpf_get_current_task_btf());
+	e->inner_tid = inner_tid(task);
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// One event covers both threads: the one leaving and the one arriving.
+SEC("tp_btf/sched_switch")
+int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_struct *next,
+	     unsigned int prev_state)
+{
+	struct autopsy_event *e;
+
+	if (!is_target(prev) && !is_target(next))
+		return 0;
+	e = new_event(EV_SWITCH);
+	if (!e)
+		return 0;
+	describe(&e->task, prev);
+	describe(&e->other, next);
+	e->prev_state = prev_state;
+	e->preempt = preempt;
+	// "Did it go to sleep?" is answered by the run queue, not by prev_state.
+	// A thread about to sleep that has a signal waiting keeps running, yet
+	// prev_state still says "sleeping".
+	e->runnable = prev->on_rq != 0;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// sched_waking runs where the wakeup was issued, so "current" is the waker. But
+// it can fire before the sleeper has finished leaving its CPU, so it only takes
+// a note here.
+SEC("tp_btf/sched_waking")
+int BPF_PROG(on_waking, struct task_struct *task)
+{
+	struct autopsy_task waker = {};
+	__u32 tid;
+
+	if (!is_target(task))
+		return 0;
+	tid = task->pid;
+	describe(&waker, bpf_get_current_task_btf());
+	bpf_map_update_elem(&wakers, &tid, &waker, BPF_ANY);
+	return 0;
+}
+
+// sched_wakeup fires when the thread is really runnable again. It may run on
+// another CPU, where "current" is meaningless, so the waker comes from the note.
+SEC("tp_btf/sched_wakeup")
+int BPF_PROG(on_wakeup, struct task_struct *task)
+{
+	struct autopsy_event *e;
+	struct autopsy_task *waker;
+	__u32 tid;
+
+	if (!is_target(task))
+		return 0;
+	tid = task->pid;
+	waker = bpf_map_lookup_elem(&wakers, &tid);
+	e = new_event(EV_WAKEUP);
+	if (e) {
+		describe(&e->task, task);
+		if (waker)
+			e->other = *waker;
+		bpf_ringbuf_submit(e, 0);
+	}
+	bpf_map_delete_elem(&wakers, &tid);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(on_exit, struct task_struct *task)
+{
+	struct autopsy_event *e;
+
+	if (!is_target(task))
+		return 0;
+	e = new_event(EV_EXIT);
+	if (!e)
+		return 0;
+	describe(&e->task, task);
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";

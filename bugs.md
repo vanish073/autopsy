@@ -21,9 +21,11 @@ found out, is part of the record.
 | B9 | Build broke after a `linux-tools` update, and the old program ran instead | ours | fixed | 2026-12-19, Shift 0 |
 | B10 | `switchcount` blamed missing root when the verifier rejected it | ours | fixed | 2026-12-19, Shift 0 |
 | B11 | `pattern solo` takes about 1.3% longer than the arithmetic says | env | accepted | 2026-12-19, Shift 1 |
-| B12 | Thread ids in kernel events are not the ids seen inside WSL | env | open | 2026-12-19, Shift 1 |
+| B12 | Thread ids in kernel events are not the ids seen inside WSL | env | fixed | 2026-12-19, Shift 1 |
 | B13 | `perf sched latency` does not know the "preempted" state this kernel reports | tool | mitigated | 2026-12-19, Shift 1 |
 | B14 | Events and schedstat split the CPU between two threads slightly differently | ours | open | 2026-12-19, Shift 1 |
+| B15 | A wakeup from an interrupt looks as if a bystander thread did it | ours | open | 2026-12-19, Shift 2 |
+| B16 | The collector said "gave way" about threads that were pushed off the CPU | ours | fixed | 2026-12-19, Shift 2 |
 
 ---
 
@@ -120,13 +122,14 @@ found out, is part of the record.
 - **Symptom:** the first root run of `tools/perf_check.sh contend` recorded 1.6 million events, then printed perf's table header and no rows for `pattern`.
 - **Cause:** WSL runs Ubuntu in its own PID namespace (`readlink /proc/self/ns/pid` gives `4026532219`; the kernel's first one is `4026531836`). The same thread has one id inside Ubuntu and another, global id in the kernel. Scheduler events carry the global id, while perf's name records carry the inside id, so perf cannot put a name to the rows. My script kept only rows named `pattern:`, so it dropped them. The namespace is confirmed; the row names are inferred, because the recording had been deleted.
 - **Fix in the script:** `tools/sched_summary.py` picks threads by the command name stored inside each event, never by id.
-- **Still open, for Shift 2:** Autopsy's own filter would hit the same trap. A probe told to watch the pid shown by `ps` would match nothing, or the wrong process. See DESIGN.md section 4.2.
+- **Fix in Autopsy (Shift 2):** its own filter would have hit the same trap, matching nothing or the wrong process. The probe now translates the id once, when the target starts (DESIGN.md section 4.2). Confirmed on a real run: the events showed the same ids as `pattern` (52722 and 52723), and none were about other programs.
 - **Lesson:** a filter that hides everything it does not recognise should say that it did. The new script fails loudly if it finds no matching events.
 
 ## B13 — `perf sched latency` does not know the "preempted" state this kernel reports
 
 - **Symptom:** none seen yet; found while reading into B12.
-- **Cause:** kernel 6.6 marks a thread that lost the CPU while still wanting it with state value 256. This perf (6.8.12) looks states up in the fixed table `RSDTtZXxKWP`, which has no such entry, so it should fail to count that thread as waiting. In `contend`, nearly all the waiting is of this kind.
+- **Cause:** kernel 6.6 marks a thread interrupted *while running kernel code* with state value 256. This perf (6.8.12) looks states up in the fixed table `RSDTtZXxKWP`, which has no such entry, so it should fail to count that thread as waiting.
+- **Correction (Shift 2):** this entry first said nearly all the waiting in `contend` is of this kind. Wrong: every turn that ended in the events we printed had the ordinary "running" state, which perf does know. The gap is real but rarer than claimed, and its effect on `contend` was never measured.
 - **Fix:** perf is now only a recorder. `tools/sched_summary.py` does the adding up and ignores the state value: no wakeup while off the CPU means the thread never slept, so it was runnable. Tested on hand-made events.
 - **Lesson:** a second witness can be wrong too. Know how it gets its number before trusting it.
 
@@ -138,3 +141,19 @@ found out, is part of the record.
 - **Why it is kept:** Autopsy will also time threads from events, so Shift 4 may see the same gap. If it grows with the number of switches, it will matter for targets that switch often.
 
 The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. They are harmless: perf is saying that one output column exists only for tracepoints, which are the only events recorded.
+
+## B15 — A wakeup from an interrupt looks as if a bystander thread did it
+
+- **Symptom:** none seen yet; found while writing the Shift 2 probes.
+- **Cause:** when a sleep ends, a timer interrupt wakes the thread. To the kernel the "current thread" is then whoever was interrupted, who had nothing to do with it. Calling that thread the waker would be false blame.
+- **Why it is not simply fixed:** the probe would have to ask "am I inside an interrupt?". That answer is in a per-CPU kernel variable (`pcpu_hot.preempt_count`), and this kernel's type information lists no per-CPU variables, so BPF cannot read it the normal way.
+- **For now:** the collector prints "woken while X was running", not "woken by X". If the CPU was idle it says "interrupt".
+- **Must be settled by:** Shift 8, before any lock blame is reported.
+
+## B16 — The collector said "gave way" about threads that were pushed off the CPU
+
+- **Symptom:** in `contend`, both threads only burn CPU and never offer it up, yet every turn ended with "gave way, still wants to run".
+- **Cause:** the printer took the tracepoint's `preempt` flag to mean "forced off". It only means "interrupted while running kernel code". When a turn ends while a thread runs its own code, the kernel switches on the way back to the program and the flag is 0.
+- **Effect:** wording only. "Still wants to run" comes from the run queue (`on_rq`) and was right.
+- **Fix:** one message for both cases, "loses the CPU but still wants to run". The comment in `bpf/events.h` is corrected. The printer test passed before this fix because it was built on the same wrong belief.
+- **Lesson:** a test written from the same misunderstanding as the code cannot catch it. Real output, read against what the program is known to do, did.

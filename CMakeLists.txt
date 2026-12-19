@@ -58,6 +58,7 @@ function(bpf_object name source)
     # which nothing uses. Strip the DWARF, keep the BTF.
     COMMAND ${LLVM_STRIP} -g ${obj}
     DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${GEN_DIR}/vmlinux.h
+            ${CMAKE_SOURCE_DIR}/bpf/events.h
     COMMENT "Compiling BPF program ${source}"
     VERBATIM)
   add_custom_command(
@@ -87,3 +88,15 @@ target_link_libraries(pattern PRIVATE Threads::Threads)
 # Preflight used by every measurement: do the kernel's timebases agree?
 add_executable(clockcheck tools/clockcheck.cpp)
 target_include_directories(clockcheck PRIVATE common)
+
+# ---- Shift 2: the scheduler probes and the collector -----------------------
+bpf_object(autopsy_bpf bpf/autopsy.bpf.c)
+add_executable(autopsy collector/main.cpp)
+target_include_directories(autopsy PRIVATE common bpf)
+target_link_libraries(autopsy PRIVATE autopsy_bpf_skel)
+
+# ---- tests (no root needed): ctest --test-dir build ------------------------
+enable_testing()
+add_executable(event_printer_test tests/event_printer_test.cpp)
+target_include_directories(event_printer_test PRIVATE collector bpf)
+add_test(NAME event_printer COMMAND event_printer_test)

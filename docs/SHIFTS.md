@@ -63,7 +63,7 @@ Rules that keep mistakes out:
 - **Learn:** `tp_btf` programs; the `sched_switch` arguments; the ring buffer;
   filtering in the kernel.
 - **Build:** `events.h`; probes for switch, waking, wakeup, wakeup_new, exit;
-  a minimal collector that prints each event.
+  a minimal collector that starts the target and prints each event.
 - **Prove:** for the Shift 1 target, read 30 printed events and explain every
   one. Events for other processes: zero.
 - **Trap:** `preempt == true` means runnable even if `prev_state` is non-zero.
