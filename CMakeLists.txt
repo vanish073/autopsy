@@ -99,6 +99,13 @@ target_link_libraries(autopsy PRIVATE autopsy_bpf_skel Threads::Threads)
 add_executable(storm testbed/targets/storm.cpp)
 target_link_libraries(storm PRIVATE Threads::Threads)
 
+# ---- Shift 6: the testbed --------------------------------------------------
+foreach(program server loadgen)
+  add_executable(${program} testbed/${program}.cpp)
+  target_include_directories(${program} PRIVATE common testbed)
+  target_link_libraries(${program} PRIVATE Threads::Threads)
+endforeach()
+
 # ---- tests (no root needed): ctest --test-dir build ------------------------
 enable_testing()
 add_executable(event_printer_test tests/event_printer_test.cpp)
@@ -144,3 +151,6 @@ target_link_options(pipeline_test_tsan PRIVATE -fsanitize=thread)
 add_test(NAME pipeline COMMAND pipeline_test)
 add_test(NAME pipeline_tsan COMMAND setarch -R $<TARGET_FILE:pipeline_test_tsan>)
 set_tests_properties(pipeline pipeline_tsan PROPERTIES TIMEOUT 120 ENVIRONMENT TSAN_OPTIONS=halt_on_error=1)
+
+add_test(NAME testbed COMMAND ${CMAKE_SOURCE_DIR}/tests/testbed_test.sh ${CMAKE_BINARY_DIR})
+set_tests_properties(testbed PROPERTIES TIMEOUT 60)

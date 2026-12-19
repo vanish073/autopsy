@@ -348,7 +348,8 @@ request means the `REQ_END` was lost: the old one is counted as lost.
 
 ## 6. The testbed and ground truth
 
-A thread-per-request C++ server plus an open-loop load generator (fixed arrival
+A C++ server with one thread per connection, where that thread handles each
+request from start to finish, plus an open-loop load generator (fixed arrival
 rate, so a slow server cannot slow the load down and hide its own latency).
 
 `request_start(id)` and `request_end(id)` are empty `noinline extern "C"`
