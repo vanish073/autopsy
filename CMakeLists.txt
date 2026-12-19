@@ -93,7 +93,11 @@ target_include_directories(clockcheck PRIVATE common)
 bpf_object(autopsy_bpf bpf/autopsy.bpf.c)
 add_executable(autopsy collector/main.cpp)
 target_include_directories(autopsy PRIVATE common bpf)
-target_link_libraries(autopsy PRIVATE autopsy_bpf_skel)
+target_link_libraries(autopsy PRIVATE autopsy_bpf_skel Threads::Threads)
+
+# A target that switches threads as fast as possible (Shift 5).
+add_executable(storm testbed/targets/storm.cpp)
+target_link_libraries(storm PRIVATE Threads::Threads)
 
 # ---- tests (no root needed): ctest --test-dir build ------------------------
 enable_testing()
@@ -128,3 +132,15 @@ set_tests_properties(spsc_queue_stress spsc_queue_tsan PROPERTIES TIMEOUT 120)
 add_executable(thread_ledger_test tests/thread_ledger_test.cpp)
 target_include_directories(thread_ledger_test PRIVATE collector bpf)
 add_test(NAME thread_ledger COMMAND thread_ledger_test)
+
+# The pipeline test, also in a ThreadSanitizer build.
+foreach(variant pipeline_test pipeline_test_tsan)
+  add_executable(${variant} tests/pipeline_test.cpp)
+  target_include_directories(${variant} PRIVATE collector bpf)
+  target_link_libraries(${variant} PRIVATE Threads::Threads)
+endforeach()
+target_compile_options(pipeline_test_tsan PRIVATE -fsanitize=thread)
+target_link_options(pipeline_test_tsan PRIVATE -fsanitize=thread)
+add_test(NAME pipeline COMMAND pipeline_test)
+add_test(NAME pipeline_tsan COMMAND setarch -R $<TARGET_FILE:pipeline_test_tsan>)
+set_tests_properties(pipeline pipeline_tsan PROPERTIES TIMEOUT 120 ENVIRONMENT TSAN_OPTIONS=halt_on_error=1)

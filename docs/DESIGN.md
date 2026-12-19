@@ -234,7 +234,8 @@ One BPF ring buffer, fixed-size records, each stamped with
 `bpf_ktime_get_ns()` (CLOCK_MONOTONIC, comparable across CPUs).
 
 If `bpf_ringbuf_reserve` fails, the event is gone. The probe increments a
-global drop counter. `REQ_START` and `REQ_END` events carry the counter's
+global drop counter. The kernel can also skip a probe that would interrupt
+itself; `recursion_misses` counts those. `REQ_START` and `REQ_END` events carry the counter's
 current value. If the two values differ, something was dropped somewhere on
 the machine while the request was alive, and the ledger is marked
 `INCOMPLETE`. This is deliberately conservative: it may flag a ledger that was
@@ -263,6 +264,8 @@ timestamp order (the timestamp is taken a moment before the slot is reserved).
 The aggregator holds events in a min-heap and releases those older than
 `newest timestamp − window` (start with 1 ms). An event that arrives older
 than what was already released is counted as `late`; a healthy run has zero.
+Measured in Shift 5 under heavy load: about 1 event in 1,000 arrived out of
+order, at most 0.12 ms, so the 1 ms window has room to spare.
 
 ### 5.3 The state machine
 

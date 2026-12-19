@@ -142,11 +142,11 @@ void impossible_sequences() {
 void recordings() {
     char path[] = "/tmp/autopsy-test-XXXXXX";
     close(mkstemp(path));
-    const autopsy::Recording out{kProcess, 3, 17.5, {exec(0, 900), dies(9, 900)}};
+    const autopsy::Recording out{kProcess, 3, 4, 5, 17.5, {exec(0, 900), dies(9, 900)}};
     autopsy::Recording in;
     CHECK(autopsy::save_recording(path, out).empty());
     CHECK(autopsy::load_recording(path, in).empty());
-    CHECK(in.target_tgid == kProcess && in.dropped == 3 && in.skew_ppm == 17.5 && in.events.size() == 2);
+    CHECK(in.target_tgid == kProcess && in.lost_in_kernel == 3 && in.lost_in_queue == 4 && in.probes_skipped == 5 && in.skew_ppm == 17.5 && in.events.size() == 2);
     CHECK(in.events.size() == 2 && in.events[1].time_ns == 9 && in.events[1].kernel_turns == 9);
 
     const long size = static_cast<long>(sizeof(autopsy::RecordingHeader) + 2 * sizeof(autopsy_event));

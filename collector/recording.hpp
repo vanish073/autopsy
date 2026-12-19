@@ -15,9 +15,13 @@ namespace autopsy {
 
 struct Recording {
     std::uint32_t target_tgid = 0;
-    std::uint64_t dropped = 0;  // events the kernel could not deliver
-    double skew_ppm = 0;        // clock skew over the run
-    std::vector<autopsy_event> events;
+    std::uint64_t lost_in_kernel = 0;  // the ring buffer was full
+    std::uint64_t lost_in_queue = 0;   // the collector's own queue was full
+    std::uint64_t probes_skipped = 0;  // the kernel refused to run a probe inside itself
+    double skew_ppm = 0;               // clock skew over the run
+    std::vector<autopsy_event> events;  // in arrival order
+
+    bool lost_anything() const { return lost_in_kernel || lost_in_queue || probes_skipped; }
 };
 
 struct RecordingHeader {
@@ -27,13 +31,13 @@ struct RecordingHeader {
     std::uint32_t target_tgid;
     std::uint32_t pad;
     std::uint64_t count;
-    std::uint64_t dropped;
+    std::uint64_t lost_in_kernel, lost_in_queue, probes_skipped;
     double skew_ppm;
 };
-static_assert(sizeof(RecordingHeader) == 48 && std::is_trivially_copyable_v<RecordingHeader>);
+static_assert(sizeof(RecordingHeader) == 64 && std::is_trivially_copyable_v<RecordingHeader>);
 
 inline constexpr char kRecordingMagic[8] = {'A', 'U', 'T', 'O', 'P', 'S', 'Y', '\n'};
-inline constexpr std::uint32_t kRecordingVersion = 1;
+inline constexpr std::uint32_t kRecordingVersion = 2;
 
 // Both return an empty string on success, or what went wrong.
 inline std::string save_recording(const std::string &path, const Recording &r) {
@@ -43,7 +47,9 @@ inline std::string save_recording(const std::string &path, const Recording &r) {
     h.event_size = sizeof(autopsy_event);
     h.target_tgid = r.target_tgid;
     h.count = r.events.size();
-    h.dropped = r.dropped;
+    h.lost_in_kernel = r.lost_in_kernel;
+    h.lost_in_queue = r.lost_in_queue;
+    h.probes_skipped = r.probes_skipped;
     h.skew_ppm = r.skew_ppm;
 
     std::FILE *f = std::fopen(path.c_str(), "wb");
@@ -64,7 +70,7 @@ inline std::string load_recording(const std::string &path, Recording &r) {
     } else if (h.version != kRecordingVersion || h.event_size != sizeof(autopsy_event)) {
         problem = path + " was made by a different version of Autopsy";
     } else {
-        r = {h.target_tgid, h.dropped, h.skew_ppm, {}};
+        r = {h.target_tgid, h.lost_in_kernel, h.lost_in_queue, h.probes_skipped, h.skew_ppm, {}};
         autopsy_event e;
         while (std::fread(&e, sizeof e, 1, f) == 1) r.events.push_back(e);
         // Also catches a file cut short in the middle of a record.

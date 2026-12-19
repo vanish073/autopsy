@@ -188,5 +188,6 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 
 - **Symptom:** a program with 60 threads, each doing about 11 ms of work in 53 to 129 turns, had 11 threads more than 1% off in CPU plus runnable time (worst 1.75%). Autopsy then printed DISAGREES, as it should.
 - **Size:** a median of 1.02 µs per turn, always about the same, so it matters only when threads run very briefly. On `solo` and `contend` the total is off by at most 0.04%.
+- **Shift 5, under heavy load:** `storm 4 2000` (8 threads, about 15,000 turns each in 2 s) lost no events and every turn count was equal, but CPU plus runnable time was 0.4 to 0.8 µs per turn short. That put 7 of 8 threads over the limit, the worst at 1.28%.
 - **Likely cause, not proven:** the probe runs slightly after the kernel has taken its own timestamp for the same wakeup.
 - **To do:** revisit in Shift 13, with the overhead work.
