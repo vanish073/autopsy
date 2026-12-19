@@ -100,3 +100,27 @@ enable_testing()
 add_executable(event_printer_test tests/event_printer_test.cpp)
 target_include_directories(event_printer_test PRIVATE collector bpf)
 add_test(NAME event_printer COMMAND event_printer_test)
+
+add_executable(spsc_queue_test tests/spsc_queue_test.cpp)
+target_include_directories(spsc_queue_test PRIVATE collector)
+add_test(NAME spsc_queue COMMAND spsc_queue_test)
+
+# The same stress test twice: at full speed, and under ThreadSanitizer, which
+# reports any access that is not properly ordered even if it happened to work.
+add_executable(spsc_queue_stress tests/spsc_queue_stress.cpp)
+target_include_directories(spsc_queue_stress PRIVATE collector bpf)
+target_link_libraries(spsc_queue_stress PRIVATE Threads::Threads)
+add_test(NAME spsc_queue_stress COMMAND spsc_queue_stress 5)
+
+add_executable(spsc_queue_tsan tests/spsc_queue_stress.cpp)
+target_include_directories(spsc_queue_tsan PRIVATE collector bpf)
+target_compile_options(spsc_queue_tsan PRIVATE -fsanitize=thread)
+target_link_options(spsc_queue_tsan PRIVATE -fsanitize=thread)
+target_link_libraries(spsc_queue_tsan PRIVATE Threads::Threads)
+# setarch -R: GCC 13's ThreadSanitizer cannot start with this kernel's address
+# randomisation (bugs.md, B17), so switch that off for this one process.
+add_test(NAME spsc_queue_tsan COMMAND setarch -R $<TARGET_FILE:spsc_queue_tsan> 1)
+# Stop at the first report: one is enough, and building more can take minutes.
+set_tests_properties(spsc_queue_tsan PROPERTIES ENVIRONMENT TSAN_OPTIONS=halt_on_error=1)
+# A hang is a failure too.
+set_tests_properties(spsc_queue_stress spsc_queue_tsan PROPERTIES TIMEOUT 120)

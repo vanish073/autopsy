@@ -26,6 +26,8 @@ found out, is part of the record.
 | B14 | Events and schedstat split the CPU between two threads slightly differently | ours | open | 2026-12-19, Shift 1 |
 | B15 | A wakeup from an interrupt looks as if a bystander thread did it | ours | open | 2026-12-19, Shift 2 |
 | B16 | The collector said "gave way" about threads that were pushed off the CPU | ours | fixed | 2026-12-19, Shift 2 |
+| B17 | ThreadSanitizer refuses to start on this kernel | tool | fixed | 2026-12-19, Shift 3 |
+| B18 | ThreadSanitizer hung instead of reporting a mistake it had found | tool | fixed | 2026-12-19, Shift 3 |
 
 ---
 
@@ -157,3 +159,16 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Effect:** wording only. "Still wants to run" comes from the run queue (`on_rq`) and was right.
 - **Fix:** one message for both cases, "loses the CPU but still wants to run". The comment in `bpf/events.h` is corrected. The printer test passed before this fix because it was built on the same wrong belief.
 - **Lesson:** a test written from the same misunderstanding as the code cannot catch it. Real output, read against what the program is known to do, did.
+
+## B17 — ThreadSanitizer refuses to start on this kernel
+
+- **Symptom:** `FATAL: ThreadSanitizer: unexpected memory mapping`, exit 66, before the test ran.
+- **Cause:** the kernel places a program at random addresses, and GCC 13's ThreadSanitizer expects them in a narrower range.
+- **Fix:** run it as `setarch -R <program>`, which turns the randomisation off for that one process. No system setting is changed. `ctest` does this.
+
+## B18 — ThreadSanitizer hung instead of reporting a mistake it had found
+
+- **Symptom:** the queue was broken on purpose in five ways. With one of them (the producer reads `popped_` without `acquire`) the test ran out of time and printed nothing, as if the mistake had not been noticed.
+- **Cause:** it had been noticed. A profile showed the time going into `ReportRace`, which replays the thread's history to build its report, and that history was very long.
+- **Fix:** the stress test runs the 2-slot queue first, so a mistake shows up early. ThreadSanitizer stops at its first report (`halt_on_error=1`), and `ctest` counts a hang as a failure. All five broken versions are now reported in under a second.
+- **Lesson:** "no error reported" and "no error" are different. Also: at full speed, without ThreadSanitizer, four of the five broken versions passed. This processor hides most ordering mistakes, so a stress test alone proves little.
