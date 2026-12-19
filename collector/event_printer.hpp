@@ -10,7 +10,7 @@
 
 #include "events.h"
 
-static_assert(sizeof(autopsy_event) == 80, "kernel and collector must agree on the layout");
+static_assert(sizeof(autopsy_event) == 104, "kernel and collector must agree on the layout");
 static_assert(std::is_trivially_copyable_v<autopsy_event>);
 
 namespace autopsy {
@@ -86,12 +86,12 @@ private:
     }
 
     std::string why_off(const autopsy_event &e) const {
-        constexpr std::uint32_t kInterruptible = 0x1, kUninterruptible = 0x2, kDead = 0x80;
+        constexpr std::uint32_t kInterruptible = 0x1, kUninterruptible = 0x2;
         const std::string to = "; CPU goes to " + name_next(e.other);
         // Not split into "pushed" and "volunteered": e.preempt cannot tell them
         // apart (bugs.md, B16).
         if (e.runnable) return "loses the CPU but still wants to run" + to;
-        if (e.prev_state & kDead) return "gone for good" + to;
+        if (e.prev_state & AUTOPSY_STATE_DEAD) return "gone for good" + to;
         if (e.prev_state & kInterruptible) return "goes to sleep" + to;
         if (e.prev_state & kUninterruptible) return "goes to sleep (cannot be interrupted)" + to;
         char raw[16];

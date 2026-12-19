@@ -282,6 +282,9 @@ while BLOCKED, …) is an impossible transition. It is counted and the ledger is
 marked `INCONSISTENT`. Impossible transitions are how lost events and bugs
 announce themselves; they are never silently repaired.
 
+The time before an impossible transition is put under `unknown`, so the totals
+still add up without guessing.
+
 Because a request is seeded RUNNING at `REQ_START`, it does not matter what the
 thread was doing before Autopsy attached.
 

@@ -145,6 +145,11 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 	// A thread about to sleep that has a signal waiting keeps running, yet
 	// prev_state still says "sleeping".
 	e->runnable = prev->on_rq != 0;
+	if (prev_state & AUTOPSY_STATE_DEAD) {
+		e->kernel_on_cpu_ns = prev->se.sum_exec_runtime;
+		e->kernel_runnable_ns = prev->sched_info.run_delay;
+		e->kernel_turns = prev->sched_info.pcount;
+	}
 	bpf_ringbuf_submit(e, 0);
 	return 0;
 }

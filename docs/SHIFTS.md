@@ -87,6 +87,9 @@ Rules that keep mistakes out:
   tests from hand-written event sequences, including impossible ones.
 - **Prove (M1):** per-thread on-CPU and runnable time within 1% of `schedstat`
   on both Shift 1 modes; on-CPU + runnable + blocked equals thread lifetime.
+  *Amended:* `schedstat` itself miscounts waits after a wakeup (bugs.md, B19).
+  That difference is accepted only in its known direction and size; CPU plus
+  runnable must still agree within 1%, and turns must be equal.
 - **Trap:** a thread that existed before you attached has an unknown state
   until its first event. Start the target after the probes.
 

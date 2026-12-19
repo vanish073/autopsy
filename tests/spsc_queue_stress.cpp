@@ -16,10 +16,10 @@
 
 namespace {
 
-// Ten copies of the same number: if a record were read while it was still being
+// Many copies of the same number: if a record were read while it was still being
 // written, the copies would differ.
 struct Record {
-    std::uint64_t copies[10];
+    std::uint64_t copies[sizeof(autopsy_event) / sizeof(std::uint64_t)];
 };
 static_assert(sizeof(Record) == sizeof(autopsy_event));
 

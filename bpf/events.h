@@ -20,6 +20,9 @@ enum autopsy_event_type {
 	EV_EXIT,      // `task` is finishing; one last EV_SWITCH follows
 };
 
+// The kernel's state bit for a thread that will never run again.
+#define AUTOPSY_STATE_DEAD 0x80
+
 // Ids here are the kernel's GLOBAL ids, not the ones `ps` shows inside WSL
 // (bugs.md, B12).
 struct autopsy_task {
@@ -49,6 +52,13 @@ struct autopsy_event {
 	__u8 preempt;
 	__u8 runnable;     // EV_SWITCH: 1 = `task` is still on the run queue
 	__u8 pad[6];
+
+	// EV_SWITCH, only when `task` leaves for good: the kernel's own totals for
+	// the thread's whole life, the same counters /proc/<tid>/schedstat shows.
+	// Autopsy never computes with them. They are there to check it against.
+	__u64 kernel_on_cpu_ns;
+	__u64 kernel_runnable_ns;
+	__u64 kernel_turns;
 };
 
 #endif

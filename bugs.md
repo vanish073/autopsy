@@ -28,6 +28,8 @@ found out, is part of the record.
 | B16 | The collector said "gave way" about threads that were pushed off the CPU | ours | fixed | 2026-12-19, Shift 2 |
 | B17 | ThreadSanitizer refuses to start on this kernel | tool | fixed | 2026-12-19, Shift 3 |
 | B18 | ThreadSanitizer hung instead of reporting a mistake it had found | tool | fixed | 2026-12-19, Shift 3 |
+| B19 | After a wakeup, the kernel counts the wait for a CPU as CPU time | env | accepted | 2026-12-19, Shift 4 |
+| B20 | Autopsy misses about 1 µs per turn | ours | open | 2026-12-19, Shift 4 |
 
 ---
 
@@ -141,6 +143,7 @@ found out, is part of the record.
 - **Size:** at most 0.15%, inside the 1% target.
 - **Cause:** not known. One run only, so it is not known whether it repeats.
 - **Why it is kept:** Autopsy will also time threads from events, so Shift 4 may see the same gap. If it grows with the number of switches, it will matter for targets that switch often.
+- **Shift 4:** not seen. In three `contend` runs Autopsy and the kernel's whole-life totals differed by at most 0.8 ms per thread. The cause of the original gap is still unknown.
 
 The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. They are harmless: perf is saying that one output column exists only for tracepoints, which are the only events recorded.
 
@@ -172,3 +175,18 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Cause:** it had been noticed. A profile showed the time going into `ReportRace`, which replays the thread's history to build its report, and that history was very long.
 - **Fix:** the stress test runs the 2-slot queue first, so a mistake shows up early. ThreadSanitizer stops at its first report (`halt_on_error=1`), and `ctest` counts a hang as a failure. All five broken versions are now reported in under a second.
 - **Lesson:** "no error reported" and "no error" are different. Also: at full speed, without ThreadSanitizer, four of the five broken versions passed. This processor hides most ordering mistakes, so a stress test alone proves little.
+
+## B19 — After a wakeup, the kernel counts the wait for a CPU as CPU time
+
+- **Symptom:** in `solo`, Autopsy said 5.0 ms runnable and the kernel 0.3 ms. CPU time differed by the same amount the other way, so the two together agreed within 0.01 ms.
+- **Cause:** after a wakeup the kernel starts a thread's CPU time from the moment of the wakeup, not from the moment it gets the CPU. Most likely because it skips a clock update there to save work (`rq_clock_skip_update`); the effect is measured, the reason is from knowledge of the source.
+- **How it was shown:** a throwaway probe recorded the kernel's own `exec_start` at each switch. Over 104 wakeups it was 2 µs away from the wakeup, while the switch itself came about 40 µs later. In `contend`, with no wakeups, the gap was 0.1 µs.
+- **Decision:** Autopsy's number is the right one, so it stays. This changed Shift 4's check: a difference is accepted only if it has this direction and is no larger than the thread's total wait after wakeups. CPU plus runnable time, which this effect cannot change, must still agree within 1%, and the number of turns must be equal.
+- **Lesson:** ground truth has its own errors. `schedstat` understates waiting for threads that sleep often.
+
+## B20 — Autopsy misses about 1 µs per turn
+
+- **Symptom:** a program with 60 threads, each doing about 11 ms of work in 53 to 129 turns, had 11 threads more than 1% off in CPU plus runnable time (worst 1.75%). Autopsy then printed DISAGREES, as it should.
+- **Size:** a median of 1.02 µs per turn, always about the same, so it matters only when threads run very briefly. On `solo` and `contend` the total is off by at most 0.04%.
+- **Likely cause, not proven:** the probe runs slightly after the kernel has taken its own timestamp for the same wakeup.
+- **To do:** revisit in Shift 13, with the overhead work.
