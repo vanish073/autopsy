@@ -33,6 +33,7 @@ public:
 
     std::uint64_t events() const { return events_; }
     std::uint64_t foreign() const { return foreign_; }  // not about the target at all
+    std::uint64_t bystanders() const { return bystanders_; }  // others taking turns on a CPU we wait for
     const ReorderWindow &reorder() const { return reorder_; }
     const ThreadLedgers &ledgers() const { return ledgers_; }
     const std::vector<autopsy_event> &first_events() const { return first_; }
@@ -41,13 +42,16 @@ private:
     void take(const autopsy_event &e) {
         if (first_.size() < keep_first_) first_.push_back(e);
         const bool about_target = e.task.tgid == tgid_ || (e.type == EV_SWITCH && e.other.tgid == tgid_);
-        foreign_ += !about_target;
+        // A switch between two others is sent only while one of ours waits.
+        const bool bystander = !about_target && e.type == EV_SWITCH && ledgers_.somebody_waits_for(e.cpu);
+        bystanders_ += bystander;
+        foreign_ += !about_target && !bystander && e.type != EV_PAUSE && e.type != EV_RESUME;
         ledgers_.add(e);
     }
 
     std::uint32_t tgid_;
     std::size_t keep_first_;
-    std::uint64_t events_ = 0, foreign_ = 0;
+    std::uint64_t events_ = 0, foreign_ = 0, bystanders_ = 0;
     ReorderWindow reorder_;
     ThreadLedgers ledgers_;
     std::vector<autopsy_event> first_;

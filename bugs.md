@@ -37,6 +37,9 @@ found out, is part of the record.
 | B25 | Autopsy can keep pushing the program it watches off the CPU | ours | open | 2026-12-19, Shift 8 |
 | B26 | Blaming the thread that did the waking is wrong in a queue | ours | fixed | 2026-12-19, Shift 8 |
 | B27 | The first version of the blame check asked the wrong question | ours | fixed | 2026-12-19, Shift 8 |
+| B28 | Recording every stranger's turn flooded the collector during a quota pause | ours | fixed | 2026-12-19, Shift 9 |
+| B29 | New bookkeeping ran before the probe read the clock (B20 again) | ours | fixed | 2026-12-19, Shift 9 |
+| B30 | The server's own stopwatch can miss a pause at the edge of a request | ours | accepted | 2026-12-19, Shift 9 |
 
 ---
 
@@ -254,3 +257,24 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Cause:** it asked who held the lock in the exact middle of a stretch. Most stretches are short: about 50 µs of holding and 100 µs of handing over while the next thread wakes up. In the middle the lock was usually free, so there was no right answer.
 - **Fix:** the logged holder of a stretch is now the thread that held the lock longest during it. The check also prints how much of the blamed time the lock was free (2 to 5%).
 - **Note:** this changed a check after it had failed. The evidence for it: of the 5,681 rejected stretches, 4,728 had exactly one holder in the log, the blamed one, and only 84 plus 60 had other holders only.
+
+## B28 — Recording every stranger's turn flooded the collector during a quota pause
+
+- **Symptom:** the first real quota run produced 480,100 events, and 45,192 of them were lost because the collector's queue was full. The run was marked INCOMPLETE, as it should be.
+- **Cause:** while one of our threads waits for a CPU, Autopsy records every switch on that CPU, to see who is in the way. With a quota our threads wait most of the time, and 462,936 of the events were strangers taking turns meanwhile.
+- **Fix:** during a pause the quota is to blame, whoever runs. The probe now stays silent then, and the event that ends the pause says who has the CPU. Comparable runs have 10,000 to 22,000 events and lose none.
+- **What is left:** waiting for a very busy CPU without a quota still records every turn. Shift 13 should measure the highest rate without loss.
+
+## B29 — New bookkeeping ran before the probe read the clock (B20 again)
+
+- **Symptom:** after Shift 9's probes were added, only 2 of 8 `storm` threads agreed with the kernel within 1%. Before, all 8 did. Every new test passed; only the old workload showed it.
+- **Cause:** the probes first noted who waits for which CPU, and read the clock after that. That took about 0.4 µs per turn, charged to the wrong state. It is the mistake of B20, made again in a new place.
+- **Fix:** every probe reads the clock first and passes the time on, so there is no longer a place to get it wrong.
+- **How it was shown:** three versions in alternating runs. Median error per turn under `storm`: Shift 8 -0.02 to +0.03 µs, with the mistake -0.37 to -0.68 µs, fixed -0.07 to +0.03 µs.
+- **Lesson:** after changing the probes, always rerun the old workloads too.
+
+## B30 — The server's own stopwatch can miss a pause at the edge of a request
+
+- **Symptom:** one request waited 300 ms according to Autopsy and 200 ms according to the server.
+- **Cause:** the quota ran out 24 µs after the request began, before the server had read its own clock. Its stopwatch missed the whole first pause of 100 ms.
+- **Decision:** Autopsy is right here, and the server cannot do better without changing what it measures. Two requests of about 2,400 in the four quota runs checked for this were affected; with the gap allowed for, none is more than 10% off.

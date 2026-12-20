@@ -286,6 +286,92 @@ void blame() {
     CHECK(many.slow_requests().at(0).blocks.at(0).held.size() == 5001 && many.slow_requests()[0].trusted());
 }
 
+autopsy_event quota(__u32 type, __u64 time, __u32 cpu, __u64 group = 7, autopsy_task running = {}) {
+    autopsy_event e{};
+    if (running.tid == 0) std::snprintf(running.comm, sizeof running.comm, "swapper/3");
+    e.running = running;
+    e.type = type;
+    e.time_ns = time;
+    e.cpu = cpu;
+    e.group = group;
+    return e;
+}
+// A thread of another program, named "x<tid>".
+autopsy_task stranger(__u32 tid) {
+    autopsy_task t{};
+    t.tid = t.tgid = tid;
+    std::snprintf(t.comm, sizeof t.comm, "x%u", tid);
+    return t;
+}
+// On `cpu`, `from` leaves and `to` arrives.
+autopsy_event turn(__u64 time, __u32 cpu, autopsy_task from, autopsy_task to, bool still_wants = true) {
+    autopsy_event e{};
+    e.type = EV_SWITCH;
+    e.time_ns = time;
+    e.cpu = cpu;
+    e.task = from;
+    e.other = to;
+    e.runnable = still_wants;
+    return e;
+}
+// `who` now waits for `cpu`, which `running` has.
+autopsy_event queues(autopsy_event_type type, __u64 time, __u32 who, __u32 cpu, autopsy_task running) {
+    autopsy_event e = event(type, time, who);
+    e.queue_cpu = static_cast<__u16>(cpu);
+    e.running = running;
+    return e;
+}
+
+void waits_for_cpu() {
+    using Cause = autopsy::Waited::Cause;
+    const autopsy_task me = task(900), mate = task(901), a = stranger(50), b = stranger(51);
+    autopsy_task idle{};
+    std::snprintf(idle.comm, sizeof idle.comm, "swapper/3");
+    const auto same = [](const autopsy::Waited &w, Cause cause, const char *who, __u32 cpu, __u64 begin, __u64 end) {
+        return w.cause == cause && w.who.name == who && w.cpu == cpu && w.begin_ns == begin && w.end_ns == end;
+    };
+    // Loses CPU 3 to a at 10; a hands it to b at 30; gets it back at 45.
+    // The switch on CPU 4 must not matter.
+    auto l = run({exec(0, 900), starts(5, 900, 1), turn(10, 3, me, a), turn(20, 4, a, b), turn(30, 3, a, b),
+                  turn(45, 3, b, me), ends(50, 900, 1), dies(60, 900)});
+    const autopsy::RequestLedger r = l.slow_requests().at(0);
+    CHECK(r.trusted() && r.waits.size() == 2 && r.waited_ns(Cause::Behind) == 35);
+    CHECK(same(r.waits.at(0), Cause::Behind, "x50", 3, 10, 30) && same(r.waits.at(1), Cause::Behind, "x51", 3, 30, 45));
+    CHECK(l.pauses() == 0 && l.paused_cpu_ns() == 0);
+
+    // The quota: paused from 9 to 40, so the wait from 10 is the quota's. After
+    // 40 it is that of the stranger who has the CPU by then. A pause on
+    // another CPU, a resume without a pause and a repeated pause change nothing.
+    l = run({exec(0, 900), starts(5, 900, 1), quota(EV_RESUME, 6, 3), quota(EV_PAUSE, 7, 4), quota(EV_PAUSE, 9, 3),
+             quota(EV_PAUSE, 9, 3), turn(10, 3, me, idle), quota(EV_RESUME, 40, 3, 7, a),
+             turn(47, 3, a, me), ends(50, 900, 1), dies(60, 900)});
+    const autopsy::RequestLedger q = l.slow_requests().at(0);
+    CHECK(q.trusted() && q.waits.size() == 2);
+    CHECK(same(q.waits.at(0), Cause::Quota, "", 3, 10, 40) && same(q.waits.at(1), Cause::Behind, "x50", 3, 40, 47));
+    CHECK(l.pauses() == 2 && l.paused_cpu_ns() == 30);
+
+    // Paused at two levels: it can go on only when both have resumed.
+    l = run({exec(0, 900), starts(5, 900, 1), quota(EV_PAUSE, 9, 3, 7), turn(10, 3, me, idle), quota(EV_PAUSE, 12, 3, 8),
+             quota(EV_RESUME, 20, 3, 7), quota(EV_RESUME, 30, 3, 8), turn(32, 3, idle, me), ends(50, 900, 1), dies(60, 900)});
+    CHECK(l.slow_requests().at(0).waited_ns(Cause::Quota) == 20 && l.slow_requests().at(0).waited_ns(Cause::Free) == 2);
+
+    // Two of ours on one paused CPU: each waits, but the CPU counts once. Then
+    // 901 is moved to CPU 5 behind b, while 900 waits on for CPU 3.
+    l = run({exec(0, 900), starts(1, 900, 1), queues(EV_NEW, 10, 901, 3, me), quota(EV_PAUSE, 20, 3),
+             turn(20, 3, me, idle), queues(EV_MOVE, 40, 901, 5, b), quota(EV_RESUME, 50, 3), turn(50, 3, idle, me),
+             turn(70, 5, b, mate), ends(80, 900, 1), dies(90, 900), dies(90, 901)});
+    const autopsy::ThreadLedger moved = l.threads().at(1);
+    CHECK(l.impossible() == 0 && l.paused_cpu_ns() == 30 && moved.runnable_ns == 60);
+    CHECK((moved.waited_ns == std::array<std::uint64_t, 3>{20, 10 + 30, 0}));
+    CHECK(l.slow_requests().at(0).waited_ns(Cause::Quota) == 30);
+
+    // Woken while somebody is using the CPU: behind them, without any switch.
+    l = run({exec(0, 900), starts(1, 900, 1), turn(10, 3, me, idle, false), queues(EV_WAKEUP, 30, 900, 6, a),
+             turn(36, 6, a, me), ends(40, 900, 1), dies(50, 900)});
+    const autopsy::RequestLedger w = l.slow_requests().at(0);
+    CHECK(w.waits.size() == 1 && same(w.waits.at(0), Cause::Behind, "x50", 6, 30, 36));
+}
+
 // The comparison with the kernel: what it accepts, and what it must not.
 void kernel_check() {
     const auto agrees = [](__u64 cpu, __u64 runnable, __u64 after_wakeup, __u64 kernel_cpu, __u64 kernel_runnable) {
@@ -339,6 +425,7 @@ int main() {
     impossible_sequences();
     requests();
     blame();
+    waits_for_cpu();
     kernel_check();
     recordings();
     if (failures == 0) std::puts("thread_ledger_test: ok");

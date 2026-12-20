@@ -142,6 +142,19 @@ void foreign_events_are_counted() {
     a.add(e);
     a.finish();
     CHECK(a.foreign() == 1 && a.events() == 1);
+
+    // The same switch is welcome while our thread waits for that CPU.
+    autopsy::Analysis b(kProcess, 0, 0);
+    autopsy_event born{};
+    born.type = EV_NEW;
+    born.task.tid = born.task.tgid = kProcess;
+    born.queue_cpu = e.cpu = 2;
+    b.add(born);
+    b.add(e);
+    e.cpu = 3;  // but not on another CPU
+    b.add(e);
+    b.finish();
+    CHECK(b.foreign() == 1 && b.bystanders() == 1);
 }
 
 }  // namespace

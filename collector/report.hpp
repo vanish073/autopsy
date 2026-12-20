@@ -104,15 +104,39 @@ struct Cause {
     std::string text;
     std::uint64_t ns = 0;
 };
-inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
-    std::vector<Cause> causes;
-    const auto add = [&causes](const std::string &text, std::uint64_t ns) {
-        const auto it = std::find_if(causes.begin(), causes.end(), [&](const Cause &c) { return c.text == text; });
-        if (it == causes.end())
-            causes.push_back({text, ns});
+class Causes {
+public:
+    void add(const std::string &text, std::uint64_t ns) {
+        const auto it = std::find_if(list_.begin(), list_.end(), [&](const Cause &c) { return c.text == text; });
+        if (it == list_.end())
+            list_.push_back({text, ns});
         else
             it->ns += ns;
-    };
+    }
+    std::vector<Cause> sorted() {
+        std::stable_sort(list_.begin(), list_.end(), [](const Cause &a, const Cause &b) { return a.ns > b.ns; });
+        return std::move(list_);
+    }
+
+private:
+    std::vector<Cause> list_;
+};
+
+inline std::vector<Cause> causes_of_waiting(const RequestLedger &r) {
+    Causes causes;
+    for (const Waited &w : r.waits) {
+        switch (w.cause) {
+        case Waited::Cause::Quota: causes.add("paused: the program's CPU quota was used up", w.length_ns()); break;
+        case Waited::Cause::Behind: causes.add("waiting for a CPU used by " + thread_name(w.who), w.length_ns()); break;
+        case Waited::Cause::Free: causes.add("about to run: the CPU was free", w.length_ns()); break;
+        }
+    }
+    return causes.sorted();
+}
+
+inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
+    Causes causes;
+    const auto add = [&causes](const std::string &text, std::uint64_t ns) { causes.add(text, ns); };
     for (const BlockedOn &b : r.blocks) {
         switch (b.kind) {
         case BlockedOn::Kind::Lock:
@@ -131,16 +155,15 @@ inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
         case BlockedOn::Kind::NoCall: add("not in a system call", b.length_ns()); break;
         }
     }
-    std::stable_sort(causes.begin(), causes.end(), [](const Cause &a, const Cause &b) { return a.ns > b.ns; });
-    return causes;
+    return causes.sorted();
 }
 
 // The single biggest thing that happened, for the table.
 inline std::string main_cause(const RequestLedger &r) {
-    const std::uint64_t cpu = r.spent_ns(Spent::OnCpu), runnable = r.spent_ns(Spent::Runnable);
+    const std::uint64_t cpu = r.spent_ns(Spent::OnCpu);
     std::vector<Cause> causes = causes_of_blocking(r);
     causes.push_back({"running on the CPU", cpu});
-    causes.push_back({"ready, but waiting for a CPU", runnable});
+    for (Cause &c : causes_of_waiting(r)) causes.push_back(std::move(c));
     causes.push_back({"not known", r.spent_ns(Spent::Unknown)});
     const Cause &top = *std::max_element(causes.begin(), causes.end(),
                                          [](const Cause &a, const Cause &b) { return a.ns < b.ns; });
@@ -163,9 +186,9 @@ inline void print_request_detail(const RequestLedger &r) {
         std::printf("   %-9s %10.3f ms  %5.1f%%   %s\n", spent_name(line.as), ms(spent),
                     r.total_ns() ? 100.0 * static_cast<double>(spent) / static_cast<double>(r.total_ns()) : 0.0,
                     line.meaning);
-        if (line.as != Spent::Blocked) continue;
+        if (line.as != Spent::Blocked && line.as != Spent::Runnable) continue;
         constexpr std::size_t kLines = 8;
-        const std::vector<Cause> causes = causes_of_blocking(r);
+        const std::vector<Cause> causes = line.as == Spent::Blocked ? causes_of_blocking(r) : causes_of_waiting(r);
         for (std::size_t i = 0; i < causes.size() && i < kLines; i++)
             std::printf("   %9s %10.3f ms           %s\n", "", ms(causes[i].ns), causes[i].text.c_str());
         if (causes.size() > kLines) std::printf("   %9s and %zu smaller causes\n", "", causes.size() - kLines);
@@ -202,9 +225,9 @@ inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
 inline std::string write_requests(const std::string &path, const ThreadLedgers &ledgers) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return "cannot create " + path;
-    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns\n", f);
+    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns,quota_ns,behind_ns,free_ns\n", f);
     for (const RequestLedger &r : ledgers.slow_requests())
-        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu\n", static_cast<unsigned long long>(r.id),
+        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", static_cast<unsigned long long>(r.id),
                      r.inner_tid, static_cast<unsigned long long>(r.begin_ns),
                      static_cast<unsigned long long>(r.end_ns),
                      static_cast<unsigned long long>(r.spent_ns(Spent::OnCpu)),
@@ -215,26 +238,40 @@ inline std::string write_requests(const std::string &path, const ThreadLedgers &
                      static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Signal)),
                      static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Timer)),
                      static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Call)),
-                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::NoCall)));
+                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::NoCall)),
+                     static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Quota)),
+                     static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Behind)),
+                     static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Free)));
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok ? "" : "cannot write " + path;
 }
 
-// Who is blamed for what: one line per holder of a lock, and one per signal.
+// Who is blamed for what: one line per holder of a lock, per signal, and per
+// stretch of waiting for a CPU.
 // For tools/check_blame.py. Returns an empty string, or what went wrong.
 inline std::string write_blame(const std::string &path, const ThreadLedgers &ledgers) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return "cannot create " + path;
-    std::fputs("request,kind,begin_ns,end_ns,other_tid\n", f);
-    const auto row = [f](std::uint64_t id, const char *kind, std::uint64_t begin, std::uint64_t end, const Other &o) {
-        std::fprintf(f, "%llu,%s,%llu,%llu,%u\n", static_cast<unsigned long long>(id), kind,
-                     static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), o.tid);
+    std::fputs("request,kind,begin_ns,end_ns,other_tid,other_name,cpu\n", f);
+    const auto row = [f](std::uint64_t id, const char *kind, std::uint64_t begin, std::uint64_t end, const Other &o,
+                         int cpu = -1) {
+        std::string name = o.name;  // a thread can call itself anything
+        std::replace_if(name.begin(), name.end(), [](char c) { return c == ',' || c == '"' || c < ' '; }, '_');
+        std::fprintf(f, "%llu,%s,%llu,%llu,%u,%s,%d\n", static_cast<unsigned long long>(id), kind,
+                     static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), o.tid, name.c_str(), cpu);
     };
-    for (const RequestLedger &r : ledgers.slow_requests())
+    for (const RequestLedger &r : ledgers.slow_requests()) {
+        for (const Waited &w : r.waits) {
+            const char *kind = w.cause == Waited::Cause::Quota    ? "quota"
+                               : w.cause == Waited::Cause::Behind ? "behind"
+                                                                  : "free";
+            row(r.id, kind, w.begin_ns, w.end_ns, w.who, static_cast<int>(w.cpu));
+        }
         for (const BlockedOn &b : r.blocks) {
             for (const Held &h : b.held) row(r.id, "held", h.begin_ns, h.end_ns, h.holder);
             if (b.kind == BlockedOn::Kind::Signal) row(r.id, "signal", b.begin_ns, b.end_ns, b.woken_by);
         }
+    }
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok ? "" : "cannot write " + path;
 }
@@ -255,12 +292,16 @@ inline int report(const Recording &recording, const Analysis &analysis, double t
     const bool has_requests = ledgers.requests() > 0 || ledgers.broken_requests() > 0;
     if (!has_requests || all_threads) print_threads(ledgers);
     const bool agrees = check_threads(ledgers, !has_requests || all_threads);
+    if (ledgers.pauses() > 0)
+        std::printf("\nCPU quota: the program was paused %llu times, and CPUs it wanted stood still for it for %.3f ms.\n",
+                    static_cast<unsigned long long>(ledgers.pauses()), ms(ledgers.paused_cpu_ns()));
     if (has_requests) print_requests(ledgers, threshold_ms);
 
-    std::uint64_t unfinished = 0, unbalanced = 0, untrusted = 0;
+    std::uint64_t unfinished = 0, unbalanced = 0, untrusted = 0, unexplained = 0;
     for (const ThreadLedger &t : ledgers.threads()) {
         unfinished += !t.gone();
         unbalanced += t.accounted_ns() != t.lifetime_ns();
+        unexplained += t.waited_ns[0] + t.waited_ns[1] + t.waited_ns[2] != t.runnable_ns;
     }
     for (const RequestLedger &r : ledgers.slow_requests()) untrusted += !r.trusted();
 
@@ -276,9 +317,13 @@ inline int report(const Recording &recording, const Analysis &analysis, double t
     line("arrived too late to sort", order.late());
     line("impossible for the thread's state", ledgers.impossible());
     line("about other programs", analysis.foreign());
+    line("threads with unexplained waiting", unexplained);
     line("threads whose end was not seen", unfinished);
     line("requests missing a start or end", ledgers.broken_requests());
     line("slow requests not to be trusted", untrusted);
+    if (analysis.bystanders() > 0)
+        std::printf("(%llu of the events are other programs taking turns on a CPU we waited for)\n",
+                    static_cast<unsigned long long>(analysis.bystanders()));
     std::printf("(%llu arrived out of order and were sorted, at most %.1f us apart; clock skew %+.0f ppm)\n",
                 static_cast<unsigned long long>(order.out_of_order() - order.late()),
                 static_cast<double>(order.worst_ns()) / 1e3, recording.skew_ppm);
@@ -288,7 +333,7 @@ inline int report(const Recording &recording, const Analysis &analysis, double t
         return 3;
     }
     if (order.late() > 0 || ledgers.impossible() > 0 || analysis.foreign() > 0 || unfinished > 0 ||
-        unbalanced > 0 || ledgers.broken_requests() > 0 || untrusted > 0 || ledgers.threads().empty() ||
+        unbalanced > 0 || unexplained > 0 || ledgers.broken_requests() > 0 || untrusted > 0 || ledgers.threads().empty() ||
         !skew_acceptable(recording.skew_ppm)) {
         std::printf("INVALID: do not use these numbers.\n");
         return 3;

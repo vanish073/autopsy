@@ -252,6 +252,30 @@ bool write_holds(const std::string &path, const std::vector<std::unique_ptr<Conn
     return std::fclose(f) == 0 && ok;
 }
 
+// How long the kernel has paused this program because its CPU quota was used
+// up, by the kernel's own count. Nothing if it has no quota.
+struct QuotaPauses {
+    long long periods = 0, usec = 0;
+};
+std::optional<QuotaPauses> read_quota_pauses() {
+    char line[512], path[512] = "";
+    std::FILE *f = std::fopen("/proc/self/cgroup", "r");
+    if (!f) return {};
+    while (std::fgets(line, sizeof line, f)) std::sscanf(line, "0::%511[^\n]", path);
+    std::fclose(f);
+    f = std::fopen(("/sys/fs/cgroup" + std::string(path) + "/cpu.stat").c_str(), "r");
+    if (!f) return {};
+    QuotaPauses q;
+    int found = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        found += std::sscanf(line, "nr_throttled %lld", &q.periods) == 1;
+        found += std::sscanf(line, "throttled_usec %lld", &q.usec) == 1;
+    }
+    std::fclose(f);
+    if (found != 2) return {};
+    return q;
+}
+
 bool parse_number(const char *text, long low, long high, long &out) {
     char *end = nullptr;
     errno = 0;
@@ -331,6 +355,7 @@ int main(int argc, char **argv) {
     std::printf("server: listening on 127.0.0.1:%d\n", options.port);
     std::fflush(stdout);
 
+    const std::optional<QuotaPauses> quota_before = read_quota_pauses();
     Shared shared;
     if (options.fault && options.fault->kind == "signal") {
         shared.signaller = std::make_unique<Signaller>(options.fault->amount_ns);
@@ -380,6 +405,9 @@ int main(int argc, char **argv) {
     }
     std::printf("server: %zu requests on %zu connections, %zu with an injected fault, clock skew %+.0f ppm\n",
                 requests, connections.size(), hit, skew);
+    if (const auto after = read_quota_pauses(); after && quota_before && after->periods > quota_before->periods)
+        std::printf("server: cpu.stat says: CPU quota used up in %lld periods, paused for %.3f ms\n",
+                    after->periods - quota_before->periods, static_cast<double>(after->usec - quota_before->usec) / 1e3);
     if (shared.signaller) std::printf("server: signals come from thread %d\n", shared.signaller->tid());
     if (!options.holds_path.empty() && !write_holds(options.holds_path, connections)) return fail("holds file");
     if (!options.truth_path.empty() && !write_truth(options.truth_path, connections)) return fail("truth file");

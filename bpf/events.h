@@ -15,11 +15,16 @@
 enum autopsy_event_type {
 	EV_EXEC = 1,  // the target program started; `task` is its main thread
 	EV_NEW,       // `task` was created by `other` and is now runnable
-	EV_SWITCH,    // `task` left the CPU and `other` got it
+	EV_SWITCH,    // `task` left the CPU and `other` got it. Also sent when neither
+	              // is ours, while one of our threads waits for that CPU and is
+	              // not paused there
 	EV_WAKEUP,    // `task` became runnable; see `other` below
 	EV_EXIT,      // `task` is finishing; one last EV_SWITCH follows
 	EV_REQ_START, // `task` begins to handle request `request_id`
 	EV_REQ_END,   // `task` is done with request `request_id`
+	EV_MOVE,      // `task`, still waiting, was moved to the queue of another CPU
+	EV_PAUSE,     // a CPU quota ran out: the kernel pauses `group` on `cpu`
+	EV_RESUME,    // ... and lets it run again
 };
 
 // The kernel's state bit for a thread that will never run again.
@@ -64,7 +69,11 @@ struct autopsy_event {
 	// ends while it runs its own code has 0, so 0 does not mean it volunteered.
 	__u8 preempt;
 	__u8 runnable;     // EV_SWITCH: 1 = `task` is still on the run queue
-	__u8 pad[6];
+	// EV_NEW, EV_WAKEUP, EV_MOVE: the CPU `task` now queues for, and the thread
+	// that had it at that moment (tid 0 = it was idle). Also in EV_RESUME.
+	__u16 queue_cpu;
+	__u8 pad[4];
+	struct autopsy_task running;
 
 	union {
 		// EV_SWITCH, only when `task` leaves for good: the kernel's own
@@ -79,6 +88,8 @@ struct autopsy_event {
 		// EV_SWITCH, when `task` goes to sleep: the call it sleeps in.
 		// EV_WAKEUP: the call `other` was in when it did the waking.
 		struct autopsy_call call;
+		// EV_PAUSE, EV_RESUME: which control group; only good for comparing.
+		__u64 group;
 		// EV_REQ_START, EV_REQ_END.
 		struct {
 			__u64 request_id;

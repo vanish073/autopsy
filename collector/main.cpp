@@ -10,6 +10,8 @@
 //   -n count   also print the first `count` events
 //   -a         with requests: print the table of all threads too
 //   -o file    save the recording
+//   -m file    the program with the request markers, if `program` only starts it
+//              (for example taskset or systemd-run)
 //   -b bytes   size of the kernel's ring buffer (a power of two, at least 4096)
 //
 // If the program has functions called request_start(id) and request_end(id),
@@ -143,7 +145,7 @@ bool count_skipped(const autopsy_bpf *skel, std::uint64_t &skipped) {
 
 int usage(const char *self) {
     std::fprintf(stderr,
-                 "usage: sudo %s [options] [-o file] [-b bytes] -- program [args...]\n"
+                 "usage: sudo %s [options] [-o file] [-b bytes] [-m file] -- program [args...]\n"
                  "       %s [options] -r file\n"
                  "options: [-t slow_ms] [-c csv_file] [-l csv_file] [-n events] [-a]\n",
                  self, self);
@@ -198,7 +200,7 @@ std::string attach_request_probes(const autopsy_bpf *skel, const std::string &fi
 // Runs the target under the probes. Returns false if nothing usable came out;
 // the reason has then been printed.
 // With `need_requests`, a target without request markers is an error.
-bool record(char **command, std::uint32_t ring_bytes, bool need_requests, autopsy::Pipeline<> &pipeline,
+bool record(char **command, const std::string &markers_in, std::uint32_t ring_bytes, bool need_requests, autopsy::Pipeline<> &pipeline,
             autopsy::Recording &recording) {
     HeldChild child(command);
     if (child.pid() < 0) {
@@ -233,9 +235,10 @@ bool record(char **command, std::uint32_t ring_bytes, bool need_requests, autops
     }
 
     Link request_links[2];
-    if (const std::string problem = attach_request_probes(skel.get(), find_program(command[0]), request_links);
+    const std::string marked = markers_in.empty() ? find_program(command[0]) : markers_in;
+    if (const std::string problem = attach_request_probes(skel.get(), marked, request_links);
         !problem.empty()) {
-        std::fprintf(stderr, "%s: no request markers (%s)%s\n", command[0], problem.c_str(),
+        std::fprintf(stderr, "%s: no request markers (%s)%s\n", marked.c_str(), problem.c_str(),
                      need_requests ? "" : "; reporting on threads only");
         if (need_requests) return false;
     }
@@ -293,15 +296,16 @@ int main(int argc, char **argv) {
     long ring_bytes = 0;  // 0 = the size compiled into the probes
     double slow_ms = 10;
     bool slow_given = false, all_threads = false;
-    std::string save_to, replay_from, csv_to, blame_to;
+    std::string save_to, replay_from, csv_to, blame_to, markers_in;
     int opt;
-    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:l:a")) != -1) {
+    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:l:m:a")) != -1) {
         char *end = nullptr;
         switch (opt) {
         case 'o': save_to = optarg; break;
         case 'r': replay_from = optarg; break;
         case 'c': csv_to = optarg; break;
         case 'l': blame_to = optarg; break;
+        case 'm': markers_in = optarg; break;
         case 'a': all_threads = true; break;
         case 'n':
             events_to_print = std::strtol(optarg, &end, 10);
@@ -350,7 +354,7 @@ int main(int argc, char **argv) {
     // The queue inside is several megabytes: too big for the stack.
     const auto pipeline =
         std::make_unique<autopsy::Pipeline<>>(keep_first, slow_ns, save_to.empty() ? nullptr : &recording.events);
-    if (!record(argv + optind, static_cast<std::uint32_t>(ring_bytes), slow_given, *pipeline, recording)) return 1;
+    if (!record(argv + optind, markers_in, static_cast<std::uint32_t>(ring_bytes), slow_given || !markers_in.empty(), *pipeline, recording)) return 1;
     if (!save_to.empty()) {
         if (const std::string problem = autopsy::save_recording(save_to, recording); !problem.empty()) {
             std::fprintf(stderr, "%s\n", problem.c_str());

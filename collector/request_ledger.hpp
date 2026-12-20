@@ -42,6 +42,21 @@ struct BlockedOn {
     std::uint64_t length_ns() const { return end_ns - begin_ns; }
 };
 
+// Part of a wait for a CPU, with one cause throughout.
+struct Waited {
+    enum class Cause {
+        Quota,   // the kernel had paused the program: its CPU quota was used up
+        Behind,  // another thread had the CPU
+        Free,    // the CPU was idle; it takes a moment to wake it up and switch
+    };
+    Cause cause;
+    Other who;  // Behind
+    std::uint32_t cpu;
+    std::uint64_t begin_ns, end_ns;
+
+    std::uint64_t length_ns() const { return end_ns - begin_ns; }
+};
+
 struct Interval {
     Spent as;
     std::uint64_t begin_ns, end_ns;
@@ -58,6 +73,7 @@ struct OpenRequest {
     std::uint64_t impossible_before = 0;  // impossible events on this thread before it started
     std::vector<Interval> intervals;
     std::vector<BlockedOn> blocks;
+    std::vector<Waited> waits;
 
     // The first interval usually began before the request did: only the part
     // inside the request counts.
@@ -81,6 +97,7 @@ struct RequestLedger {
     bool inconsistent = false;  // its events contradict each other
     std::vector<Interval> intervals;
     std::vector<BlockedOn> blocks;
+    std::vector<Waited> waits;  // why it was runnable and not running
 
     std::uint64_t total_ns() const { return end_ns - begin_ns; }
     std::uint64_t spent_ns(Spent as) const {
@@ -95,6 +112,18 @@ struct RequestLedger {
             if (b.kind == kind) sum += b.length_ns();
         return sum;
     }
+    std::uint64_t waited_ns(Waited::Cause cause) const {
+        std::uint64_t sum = 0;
+        for (const Waited &w : waits)
+            if (w.cause == cause) sum += w.length_ns();
+        return sum;
+    }
+    // Every moment of waiting for a CPU has exactly one cause.
+    bool waits_explained() const {
+        std::uint64_t sum = 0;
+        for (const Waited &w : waits) sum += w.length_ns();
+        return sum == spent_ns(Spent::Runnable);
+    }
     bool balanced() const {
         std::uint64_t at = begin_ns;
         for (const Interval &i : intervals) {
@@ -103,7 +132,7 @@ struct RequestLedger {
         }
         return at == end_ns;
     }
-    bool trusted() const { return !incomplete && !inconsistent && balanced(); }
+    bool trusted() const { return !incomplete && !inconsistent && balanced() && waits_explained(); }
 };
 
 }  // namespace autopsy

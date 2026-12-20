@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -51,6 +52,12 @@ struct ThreadLedger {
     std::optional<OpenRequest> request;  // the one it is working on now
     autopsy_call sleeps_in{};            // BLOCKED: the call it went to sleep in
 
+    // RUNNABLE: the CPU it queues for, and the causes of this wait so far.
+    std::uint32_t queue_cpu = 0;
+    std::vector<Waited> waits;
+    // All its waits for a CPU, by Waited::Cause. Together they are runnable_ns.
+    std::array<std::uint64_t, 3> waited_ns{};
+
     // The kernel's own totals, filled in when the thread is gone.
     std::uint64_t kernel_on_cpu_ns = 0, kernel_runnable_ns = 0, kernel_turns = 0;
 
@@ -71,9 +78,16 @@ public:
         case EV_EXEC: begin(e, ThreadState::Running, false); break;
         case EV_NEW: begin(e, ThreadState::Runnable, true); break;
         case EV_SWITCH:
+            // Whoever waits for this CPU was behind the old thread until now,
+            // and is behind the new one from here on.
+            settle(e.cpu, e.time_ns);
+            cpus_[e.cpu].running = e.other;
             if (ours(e.task)) leaves_cpu(e);
             if (ours(e.other)) gets_cpu(e);
             break;
+        case EV_MOVE: moves(e); break;
+        case EV_PAUSE:
+        case EV_RESUME: changes_quota(e); break;
         case EV_WAKEUP: wakes(e); break;
         case EV_EXIT: exits(e); break;
         case EV_REQ_START: starts_request(e); break;
@@ -88,6 +102,16 @@ public:
     void finish() {
         for (ThreadLedger &t : threads_) abandon_request(t);
     }
+
+    bool somebody_waits_for(std::uint32_t cpu) const {
+        const auto it = cpus_.find(cpu);
+        return it != cpus_.end() && !it->second.waiting.empty();
+    }
+
+    // CPU quota. `paused_cpu_ns` counts each CPU once, however many threads were
+    // waiting for it; that is also how the kernel counts (cpu.stat).
+    std::uint64_t pauses() const { return pauses_; }
+    std::uint64_t paused_cpu_ns() const { return paused_cpu_ns_; }
 
     const std::vector<RequestLedger> &slow_requests() const { return slow_requests_; }  // in order of their end
     std::uint64_t requests() const { return requests_; }                // complete ones, fast and slow
@@ -114,7 +138,83 @@ private:
         std::size_t trim_at = 1024;
     };
 
+    // A CPU that our threads wait for.
+    struct Cpu {
+        autopsy_task running{};              // up to date only while somebody waits
+        std::vector<std::size_t> waiting;    // indices into threads_
+        std::vector<std::uint64_t> paused;   // the groups paused here right now
+        std::uint64_t settled_ns = 0;        // all waits are accounted for up to here
+    };
+
     bool ours(const autopsy_task &t) const { return t.tgid == tgid_; }
+
+    // Gives every thread that waits for this CPU the time since the last change.
+    void settle(std::uint32_t number, std::uint64_t now) {
+        Cpu &cpu = cpus_[number];
+        if (now <= cpu.settled_ns) return;
+        const std::uint64_t from = cpu.settled_ns;
+        cpu.settled_ns = now;
+        if (cpu.waiting.empty()) return;
+        Waited w{Waited::Cause::Free, {}, number, 0, now};
+        if (!cpu.paused.empty()) {
+            // Even if another program runs here meanwhile, the quota comes
+            // first: without it we would get our share.
+            w.cause = Waited::Cause::Quota;
+            paused_cpu_ns_ += now - from;
+        } else if (cpu.running.tid != 0 || cpu.running.comm[0] == '\0') {
+            w.cause = Waited::Cause::Behind;  // no name if an event was lost
+            w.who = other(cpu.running);
+        }
+        for (const std::size_t i : cpu.waiting) {
+            ThreadLedger &t = threads_[i];
+            w.begin_ns = std::max(from, t.since_ns);
+            if (w.begin_ns >= now) continue;
+            t.waited_ns[static_cast<std::size_t>(w.cause)] += w.length_ns();
+            Waited *last = t.waits.empty() ? nullptr : &t.waits.back();
+            if (last && last->end_ns == w.begin_ns && last->cause == w.cause && last->cpu == w.cpu &&
+                last->who.tid == w.who.tid && last->who.name == w.who.name)
+                last->end_ns = now;
+            else
+                t.waits.push_back(w);
+        }
+    }
+
+    void joins_queue(ThreadLedger &t, std::uint32_t number, std::uint64_t now) {
+        settle(number, now);
+        t.queue_cpu = number;
+        cpus_[number].waiting.push_back(static_cast<std::size_t>(&t - threads_.data()));
+    }
+    void leaves_queue(ThreadLedger &t, std::uint64_t now) {
+        settle(t.queue_cpu, now);
+        std::erase(cpus_[t.queue_cpu].waiting, static_cast<std::size_t>(&t - threads_.data()));
+    }
+
+    void moves(const autopsy_event &e) {
+        ThreadLedger *t = find(e.task);
+        if (!t) return;
+        if (t->state != ThreadState::Runnable) {
+            t->impossible++;
+            return;
+        }
+        leaves_queue(*t, e.time_ns);
+        joins_queue(*t, e.queue_cpu, e.time_ns);
+        cpus_[e.queue_cpu].running = e.running;
+    }
+
+    void changes_quota(const autopsy_event &e) {
+        settle(e.cpu, e.time_ns);
+        Cpu &cpu = cpus_[e.cpu];
+        const auto it = std::find(cpu.paused.begin(), cpu.paused.end(), e.group);
+        if (e.type == EV_PAUSE && it == cpu.paused.end()) {
+            cpu.paused.push_back(e.group);
+            pauses_++;
+        } else if (e.type == EV_RESUME && it != cpu.paused.end()) {
+            cpu.paused.erase(it);
+        }
+        // Nobody reported the switches during the pause.
+        if (e.type == EV_RESUME) cpu.running = e.running;
+        // Otherwise the pause began before the target did, or an event was lost.
+    }
 
     ThreadLedger *find(const autopsy_task &who) {
         const auto it = current_.find(who.tid);
@@ -142,6 +242,10 @@ private:
         t.turns = state == ThreadState::Running ? 1 : 0;
         current_[t.tid] = threads_.size();
         threads_.push_back(t);
+        if (state == ThreadState::Runnable) {
+            joins_queue(threads_.back(), e.queue_cpu, e.time_ns);
+            cpus_[e.queue_cpu].running = e.running;
+        }
     }
 
     static Spent spent_as(ThreadState state) {
@@ -152,12 +256,18 @@ private:
 
     // End the current state at `now` and begin `next`. `possible` says whether
     // this event can follow from the current state.
-    static void move(ThreadLedger &t, std::uint64_t now, ThreadState next, bool possible) {
+    void move(ThreadLedger &t, std::uint64_t now, ThreadState next, bool possible) {
         if (now < t.since_ns) {  // time ran backwards
             possible = false;
             now = t.since_ns;
         }
         const std::uint64_t spent = now - t.since_ns;
+        if (t.state == ThreadState::Runnable) {
+            leaves_queue(t, now);
+            if (t.request && possible)
+                t.request->waits.insert(t.request->waits.end(), t.waits.begin(), t.waits.end());
+            t.waits.clear();
+        }
         // A block that ended with a wakeup is added by wakes(), which knows why.
         const bool explained = possible && t.state == ThreadState::Blocked;
         if (t.request && !explained)
@@ -191,6 +301,7 @@ private:
                                  : e.runnable ? ThreadState::Runnable
                                               : ThreadState::Blocked;
         move(*t, e.time_ns, next, t->state == ThreadState::Running);
+        if (next == ThreadState::Runnable) joins_queue(*t, e.cpu, t->since_ns);
         if (dead) {
             abandon_request(*t);
             t->kernel_on_cpu_ns = e.kernel_on_cpu_ns;
@@ -217,6 +328,8 @@ private:
             if (t->request && e.time_ns >= t->since_ns) t->request->add_blocked(std::move(why));
             move(*t, e.time_ns, ThreadState::Runnable, true);
             t->woken = true;
+            joins_queue(*t, e.queue_cpu, t->since_ns);
+            cpus_[e.queue_cpu].running = e.running;
         } else {
             t->redundant_wakeups++;
         }
@@ -338,6 +451,7 @@ private:
             slow.inconsistent = t->impossible != r.impossible_before;
             slow.intervals = std::move(r.intervals);
             slow.blocks = std::move(r.blocks);
+            slow.waits = std::move(r.waits);
             slow_requests_.push_back(std::move(slow));
         }
         t->request.reset();
@@ -351,6 +465,8 @@ private:
     std::uint32_t tgid_;
     std::uint64_t slow_ns_;
     std::unordered_map<std::uint64_t, Lock> locks_;  // by address
+    std::unordered_map<std::uint32_t, Cpu> cpus_;
+    std::uint64_t pauses_ = 0, paused_cpu_ns_ = 0;
     std::vector<RequestLedger> slow_requests_;
     std::uint64_t requests_ = 0, broken_requests_ = 0;
     std::vector<ThreadLedger> threads_;                         // in order of appearance

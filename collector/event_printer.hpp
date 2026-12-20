@@ -11,7 +11,7 @@
 #include "events.h"
 #include "syscalls.hpp"
 
-static_assert(sizeof(autopsy_event) == 104, "kernel and collector must agree on the layout");
+static_assert(sizeof(autopsy_event) == 128, "kernel and collector must agree on the layout");
 static_assert(std::is_trivially_copyable_v<autopsy_event>);
 
 namespace autopsy {
@@ -42,6 +42,8 @@ public:
         case EV_SWITCH:
             if (ours(e.task)) line(e, "OFF", e.task, why_off(e));
             if (ours(e.other)) line(e, "ON", e.other, "gets the CPU after " + name(e.task));
+            if (!ours(e.task) && !ours(e.other))
+                line(e, "(other)", e.other, name_next(e.other) + " gets the CPU; one of ours is waiting for it");
             break;
         case EV_WAKEUP:
             line(e, "WAKE", e.task, "can run again, now waiting for a CPU; " + woken_by(e.other));
@@ -55,6 +57,11 @@ public:
         case EV_REQ_END:
             line(e, "<REQ", e.task, "finishes request " + std::to_string(e.request_id));
             break;
+        case EV_MOVE:
+            line(e, "MOVE", e.task, "still waiting, now for CPU " + std::to_string(e.queue_cpu));
+            break;
+        case EV_PAUSE: quota_line(e, "PAUSE", "CPU quota used up: our threads may not run on this CPU"); break;
+        case EV_RESUME: quota_line(e, "RESUME", "new CPU quota: our threads may run on this CPU again"); break;
         default:
             line(e, "?", e.task, "unknown event type " + std::to_string(e.type));
         }
@@ -72,6 +79,8 @@ private:
                      static_cast<unsigned long long>(number_), static_cast<double>(since) / 1e6, e.cpu,
                      what, shown_id(who), detail.c_str());
     }
+
+    void quota_line(const autopsy_event &e, const char *what, const char *detail) const { line(e, what, e.task, detail); }
 
     // Our own threads are shown with the id they have inside WSL, the one `ps`
     // and `pattern` print.

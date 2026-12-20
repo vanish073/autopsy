@@ -40,6 +40,29 @@ struct {
 	__type(value, struct waker_note);
 } wakers SEC(".maps");
 
+// Which of our threads wait for a CPU, and how many per CPU. While one waits,
+// every switch on that CPU is of interest: it shows who was served instead.
+#define MAX_CPUS 512  // a power of two
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);    // thread
+	__type(value, __u32);  // CPU
+} queued SEC(".maps");
+__u32 queue_length[MAX_CPUS];
+__u32 paused[MAX_CPUS];  // how many of our control groups are paused there
+
+// The control groups whose quota applies to the target: its own and all those
+// above it. The value tells the current ones from those before the last exec.
+#define MAX_GROUP_DEPTH 16
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u64);
+	__type(value, __u32);
+} groups SEC(".maps");
+__u32 groups_version;
+
 // ---- helpers ---------------------------------------------------------------
 static __always_inline bool is_target(struct task_struct *task)
 {
@@ -52,6 +75,44 @@ static __always_inline void describe(struct autopsy_task *out, struct task_struc
 	out->tid = task->pid;  // the kernel calls a thread id "pid"
 	out->tgid = task->tgid;
 	bpf_probe_read_kernel_str(out->comm, sizeof(out->comm), task->comm);
+}
+
+static __always_inline void joins_queue(__u32 tid, __u32 cpu)
+{
+	// Fails if it is there already: it was woken twice.
+	if (bpf_map_update_elem(&queued, &tid, &cpu, BPF_NOEXIST) == 0)
+		__sync_fetch_and_add(&queue_length[cpu & (MAX_CPUS - 1)], 1);
+}
+
+static __always_inline void leaves_queue(__u32 tid)
+{
+	__u32 *cpu = bpf_map_lookup_elem(&queued, &tid);
+
+	if (!cpu)
+		return;
+	__sync_fetch_and_add(&queue_length[*cpu & (MAX_CPUS - 1)], -1);
+	bpf_map_delete_elem(&queued, &tid);
+}
+
+// Who has `cpu` right now? Each control group has one queue per CPU, and each of
+// those points to the CPU's main queue, which knows.
+static __always_inline void describe_running(struct autopsy_event *e, struct cfs_rq *queue)
+{
+	struct task_struct *running = BPF_CORE_READ(queue, rq, curr);
+
+	e->queue_cpu = BPF_CORE_READ(queue, rq, cpu);
+	e->running.tid = BPF_CORE_READ(running, pid);
+	e->running.tgid = BPF_CORE_READ(running, tgid);
+	BPF_CORE_READ_STR_INTO(&e->running.comm, running, comm);
+}
+static __always_inline void describe_queue(struct autopsy_event *e, struct task_struct *task,
+					   __u32 cpu)
+{
+	struct cfs_rq **queues = BPF_CORE_READ(task, sched_task_group, cfs_rq);
+	struct cfs_rq *queue = NULL;
+
+	bpf_probe_read_kernel(&queue, sizeof(queue), &queues[cpu]);
+	describe_running(e, queue);
 }
 
 #define PF_KTHREAD 0x00200000
@@ -90,11 +151,11 @@ static __always_inline __u32 inner_tid(struct task_struct *task)
 // Reserve a record in the ring buffer. Every reserved record must be submitted;
 // the verifier refuses a program that could forget one.
 //
-// The clock is read first. Reserving can take microseconds when several CPUs do
-// it at once, and that would count as time the thread did not spend (B20).
-static __always_inline struct autopsy_event *new_event(__u32 type)
+// `now` is the time the event happened. Every probe reads the clock before it
+// does anything else: notes and reserving take time, up to microseconds when
+// several CPUs do it at once, and that would be charged to the wrong state (B20).
+static __always_inline struct autopsy_event *new_event(__u32 type, __u64 now)
 {
-	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 
 	if (!e) {
@@ -111,14 +172,34 @@ static __always_inline struct autopsy_event *new_event(__u32 type)
 
 // ---- probes ----------------------------------------------------------------
 
+static __always_inline void note_groups(struct task_struct *task)
+{
+	struct task_group *group = BPF_CORE_READ(task, sched_task_group);
+	__u32 version = ++groups_version;
+
+	for (int i = 0; i < MAX_GROUP_DEPTH && group; i++) {
+		__u64 key = (__u64)group;
+
+		bpf_map_update_elem(&groups, &key, &version, BPF_ANY);
+		group = BPF_CORE_READ(group, parent);
+	}
+}
+
 // The target program starts. This runs in the target's own context, the one
 // place where the kernel can translate the id we were given into a global one.
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(on_exec, struct task_struct *task, pid_t old_pid, struct linux_binprm *bprm)
 {
 	struct bpf_pidns_info ns = {};
+	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e;
 
+	if (is_target(task)) {
+		// A wrapper such as systemd-run or taskset has become the real
+		// program, possibly in another control group.
+		note_groups(task);
+		return 0;
+	}
 	if (target_tgid)
 		return 0;  // already found
 	// Fails for a process in another namespace, which cannot be the target.
@@ -127,8 +208,9 @@ int BPF_PROG(on_exec, struct task_struct *task, pid_t old_pid, struct linux_binp
 	if (ns.tgid != wanted_tgid)
 		return 0;
 	target_tgid = task->tgid;
+	note_groups(task);
 
-	e = new_event(EV_EXEC);
+	e = new_event(EV_EXEC, now);
 	if (!e)
 		return 0;
 	describe(&e->task, task);
@@ -141,12 +223,16 @@ SEC("tp_btf/sched_wakeup_new")
 int BPF_PROG(on_wakeup_new, struct task_struct *task)
 {
 	struct autopsy_event *e;
+	__u64 now;
 
 	if (!is_target(task))
 		return 0;
-	e = new_event(EV_NEW);
+	now = bpf_ktime_get_ns();
+	joins_queue(task->pid, task->thread_info.cpu);
+	e = new_event(EV_NEW, now);
 	if (!e)
 		return 0;
+	describe_queue(e, task, task->thread_info.cpu);
 	describe(&e->task, task);
 	describe(&e->other, bpf_get_current_task_btf());
 	e->inner_tid = inner_tid(task);
@@ -159,11 +245,23 @@ SEC("tp_btf/sched_switch")
 int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_struct *next,
 	     unsigned int prev_state)
 {
+	__u32 cpu = bpf_get_smp_processor_id() & (MAX_CPUS - 1);
 	struct autopsy_event *e;
+	__u64 now;
 
-	if (!is_target(prev) && !is_target(next))
+	// Strangers matter only while one of ours waits here. While ours are
+	// paused, the quota is to blame, whoever runs.
+	if (!is_target(prev) && !is_target(next) && (!queue_length[cpu] || paused[cpu]))
 		return 0;
-	e = new_event(EV_SWITCH);
+	now = bpf_ktime_get_ns();
+	if (is_target(prev)) {
+		leaves_queue(prev->pid);  // it was running; clears a stale note
+		if (prev->on_rq)
+			joins_queue(prev->pid, cpu);
+	}
+	if (is_target(next))
+		leaves_queue(next->pid);
+	e = new_event(EV_SWITCH, now);
 	if (!e)
 		return 0;
 	describe(&e->task, prev);
@@ -211,16 +309,22 @@ SEC("tp_btf/sched_wakeup")
 int BPF_PROG(on_wakeup, struct task_struct *task)
 {
 	struct autopsy_event *e;
+	__u64 now;
 	struct waker_note *waker;
 	__u32 tid;
 
 	if (!is_target(task))
 		return 0;
-	e = new_event(EV_WAKEUP);
+	now = bpf_ktime_get_ns();
 	tid = task->pid;
+	// A thread woken just before it fell asleep is still on its CPU.
+	if (!task->on_cpu)
+		joins_queue(tid, task->thread_info.cpu);
+	e = new_event(EV_WAKEUP, now);
 	waker = bpf_map_lookup_elem(&wakers, &tid);
 	if (e) {
 		describe(&e->task, task);
+		describe_queue(e, task, task->thread_info.cpu);
 		e->call.number = AUTOPSY_NO_CALL;
 		if (waker) {
 			e->other = waker->task;
@@ -232,14 +336,85 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 	return 0;
 }
 
+// The kernel moves a waiting thread to another CPU. It also calls this for a
+// thread that is just being woken; that one is not in a queue yet, and the
+// wakeup event will say where it went.
+SEC("tp_btf/sched_migrate_task")
+int BPF_PROG(on_move, struct task_struct *task, int new_cpu)
+{
+	struct autopsy_event *e;
+	__u64 now;
+
+	if (!is_target(task) || !task->on_rq || task->on_cpu)
+		return 0;
+	now = bpf_ktime_get_ns();
+	leaves_queue(task->pid);
+	joins_queue(task->pid, new_cpu);
+	e = new_event(EV_MOVE, now);
+	if (!e)
+		return 0;
+	describe(&e->task, task);
+	describe_queue(e, task, new_cpu);
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// ---- CPU quota -------------------------------------------------------------
+// A control group may use only so much CPU time per period. When it has used it
+// up, the kernel pauses the group's queue on each CPU until the next period.
+// The threads in it stay "runnable"; they are just not picked.
+static __always_inline void quota_event(__u32 type, struct cfs_rq *queue)
+{
+	__u64 group = (__u64)BPF_CORE_READ(queue, tg);
+	__u32 *version = bpf_map_lookup_elem(&groups, &group);
+	__u32 cpu = BPF_CORE_READ(queue, rq, cpu);  // not always the one we run on
+	__u32 *depth = &paused[cpu & (MAX_CPUS - 1)];
+	__u64 now = bpf_ktime_get_ns();
+	struct autopsy_event *e;
+
+	if (!version || *version != groups_version)
+		return;  // some other program's quota
+	if (type == EV_PAUSE)
+		__sync_fetch_and_add(depth, 1);
+	else if (*depth)  // 0 if the pause began before the target did
+		__sync_fetch_and_add(depth, -1);
+	e = new_event(type, now);
+	if (!e)
+		return;
+	e->cpu = cpu;
+	e->group = group;
+	if (type == EV_RESUME)
+		describe_running(e, queue);
+	bpf_ringbuf_submit(e, 0);
+}
+
+// After the function: it may find some quota left after all and not pause.
+SEC("fexit/throttle_cfs_rq")
+int BPF_PROG(on_pause, struct cfs_rq *queue)
+{
+	if (BPF_CORE_READ(queue, throttled))
+		quota_event(EV_PAUSE, queue);
+	return 0;
+}
+
+// Before the function: afterwards it no longer says whether it was paused.
+SEC("fentry/unthrottle_cfs_rq")
+int BPF_PROG(on_resume, struct cfs_rq *queue)
+{
+	if (BPF_CORE_READ(queue, throttled))
+		quota_event(EV_RESUME, queue);
+	return 0;
+}
+
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(on_exit, struct task_struct *task)
 {
+	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e;
 
 	if (!is_target(task))
 		return 0;
-	e = new_event(EV_EXIT);
+	e = new_event(EV_EXIT, now);
 	if (!e)
 		return 0;
 	describe(&e->task, task);
@@ -254,12 +429,13 @@ int BPF_PROG(on_exit, struct task_struct *task)
 static __always_inline int request_event(__u32 type, __u64 id)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
+	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e;
 
 	// Another process may be running the same program file.
 	if (!is_target(task))
 		return 0;
-	e = new_event(type);
+	e = new_event(type, now);
 	if (!e)
 		return 0;
 	describe(&e->task, task);

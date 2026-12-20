@@ -104,7 +104,7 @@ add_executable(storm testbed/targets/storm.cpp)
 target_link_libraries(storm PRIVATE Threads::Threads)
 
 # ---- Shift 6: the testbed --------------------------------------------------
-foreach(program server loadgen)
+foreach(program server loadgen hog)
   add_executable(${program} testbed/${program}.cpp)
   target_include_directories(${program} PRIVATE common testbed)
   target_link_libraries(${program} PRIVATE Threads::Threads)

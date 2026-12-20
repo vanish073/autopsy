@@ -112,8 +112,9 @@ Rules that follow:
    ADJUSTED), but under skew its milliseconds are not real milliseconds.
 3. Ground truth of the form "wall time - thread CPU time" takes wall time from
    `CLOCK_MONOTONIC_RAW`.
-4. **verify** in Shift 9: the CPU-quota period is a timer (ADJUSTED) while
-   consumed runtime is scheduler time (RAW).
+4. The CPU-quota period is a timer (ADJUSTED) while `cpu.stat` counts in
+   scheduler time (RAW). In Shift 9 the skew was at most 830 ppm, so this is
+   worth less than 0.1%.
 
 ## 3. Architecture
 
@@ -159,7 +160,8 @@ Three rules shape it:
 | `sched_wakeup_new` | `tp_btf` | a new thread's first runnable moment | M1 |
 | `sched_process_exit` | `tp_btf` | clean up per-thread state | M1 |
 | `request_start` / `request_end` in the target binary | uprobe | request boundaries | M2 |
-| `throttle_cfs_rq` / `unthrottle_cfs_rq` | kprobe | CPU-quota pause windows per (cgroup, CPU) | M3 |
+| `sched_migrate_task` | `tp_btf` | a waiting thread is moved to another CPU's queue | M3 |
+| `throttle_cfs_rq` / `unthrottle_cfs_rq` | `fexit` / `fentry` | CPU-quota pause windows per (cgroup, CPU) | M3 |
 | `tcp_sendmsg` / `tcp_recvmsg` | kprobe | which socket a thread is using | M3 |
 | `tcp:tcp_retransmit_skb` | tracepoint | a retransmit on a socket | M3 |
 
@@ -169,7 +171,10 @@ program stays portable across kernel versions (CO-RE).
 
 The target process id is a read-only global set before the program is loaded.
 An event is emitted from `sched_switch` only if `prev` or `next` belongs to
-the target.
+the target, or if one of the target's threads waits for this CPU and is not
+paused by a quota there. The second kind shows who is being served instead.
+
+Every probe reads the clock before anything else (bugs.md, B20 and B29).
 
 ### 4.2 Reading `sched_switch` correctly
 
@@ -312,8 +317,22 @@ unknown; it is never folded into a named cause.
 Throttling needs care: a throttled thread is *not* blocked. The kernel keeps
 it in the runnable state and simply stops picking it. So quota pauses hide
 inside RUNNABLE intervals and are separated only by overlapping them with the
-throttle windows. **verify** in Shift 9; the throttle code changed in later
-kernels, so this is tied to 6.6.
+throttle windows. Checked in Shift 9 against `cpu.stat`: the sums differ by at
+most 0.4%. The throttle code changed in later kernels, so this is tied to 6.6.
+
+How a wait is divided: each CPU has a list of our threads waiting for it. At
+every change on that CPU (a switch, a pause, a resume, a thread moved here or
+away) the time since the last change is given to everyone on the list, with the
+cause that held during it:
+
+1. paused by the quota, if any of the target's control groups is paused there.
+   This comes first, even if another program is running meanwhile;
+2. otherwise "behind X", the thread that has the CPU;
+3. otherwise the CPU was free, and the time is what waking it up takes.
+
+The parts add up to the RUNNABLE time exactly; a run where they do not is
+INVALID. "Behind X" names who had the CPU, which is not always who used most of
+it: a thread can also wait behind others of its own program.
 
 ### 5.5 Lock blame, stated honestly
 
@@ -402,8 +421,10 @@ predict by hand.
 - Hypervisor steal time is counted as on-CPU.
 - `read`/`write` on a socket and on a file share a syscall number; without
   `in_iowait` they land in "blocked, other".
-- A quota set on a parent cgroup throttles children too; version one matches
-  only the thread's own cgroup.
+- A quota on any control group above the target's is followed too, up to 16
+  levels. Tested with hand-made events only, not on a real parent group.
+- The control groups are looked up when the program starts. If it is moved to
+  another group later, that group's quota is not seen.
 
 ## 9. Repository layout
 
