@@ -18,8 +18,9 @@ namespace autopsy {
 class Analysis {
 public:
     // Keeps the first `keep_first` events, in time order, for printing.
-    Analysis(std::uint32_t target_tgid, std::size_t keep_first)
-        : tgid_(target_tgid), keep_first_(keep_first), ledgers_(target_tgid) {}
+    // Requests that took at least `slow_ns` get a ledger.
+    Analysis(std::uint32_t target_tgid, std::size_t keep_first, std::uint64_t slow_ns)
+        : tgid_(target_tgid), keep_first_(keep_first), ledgers_(target_tgid, slow_ns) {}
 
     void add(const autopsy_event &e) {
         events_++;
@@ -27,6 +28,7 @@ public:
     }
     void finish() {
         reorder_.finish([this](const autopsy_event &next) { take(next); });
+        ledgers_.finish();
     }
 
     std::uint64_t events() const { return events_; }

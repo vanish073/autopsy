@@ -16,11 +16,14 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "events.h"
+#include "request_ledger.hpp"
 
 namespace autopsy {
 
@@ -43,6 +46,8 @@ struct ThreadLedger {
     std::uint64_t impossible = 0;         // events that could not follow the previous one
     std::uint64_t redundant_wakeups = 0;  // woken while already awake; harmless
 
+    std::optional<OpenRequest> request;  // the one it is working on now
+
     // The kernel's own totals, filled in when the thread is gone.
     std::uint64_t kernel_on_cpu_ns = 0, kernel_runnable_ns = 0, kernel_turns = 0;
 
@@ -53,7 +58,10 @@ struct ThreadLedger {
 
 class ThreadLedgers {
 public:
-    explicit ThreadLedgers(std::uint32_t target_tgid) : tgid_(target_tgid) {}
+    // Requests that took at least `slow_ns` keep their ledger; the others are
+    // only counted.
+    explicit ThreadLedgers(std::uint32_t target_tgid, std::uint64_t slow_ns = 0)
+        : tgid_(target_tgid), slow_ns_(slow_ns) {}
 
     void add(const autopsy_event &e) {
         switch (e.type) {
@@ -65,11 +73,22 @@ public:
             break;
         case EV_WAKEUP: wakes(e); break;
         case EV_EXIT: exits(e); break;
+        case EV_REQ_START: starts_request(e); break;
+        case EV_REQ_END: ends_request(e); break;
         default: orphans_++;
         }
     }
 
     const std::vector<ThreadLedger> &threads() const { return threads_; }
+
+    // The recording is over. Requests still open will never get their end.
+    void finish() {
+        for (ThreadLedger &t : threads_) abandon_request(t);
+    }
+
+    const std::vector<RequestLedger> &slow_requests() const { return slow_requests_; }  // in order of their end
+    std::uint64_t requests() const { return requests_; }                // complete ones, fast and slow
+    std::uint64_t broken_requests() const { return broken_requests_; }  // start or end missing
 
     // Events that fit no known thread, or of no known type.
     std::uint64_t orphans() const { return orphans_; }
@@ -111,6 +130,12 @@ private:
         threads_.push_back(t);
     }
 
+    static Spent spent_as(ThreadState state) {
+        return state == ThreadState::Running    ? Spent::OnCpu
+               : state == ThreadState::Runnable ? Spent::Runnable
+                                                : Spent::Blocked;
+    }
+
     // End the current state at `now` and begin `next`. `possible` says whether
     // this event can follow from the current state.
     static void move(ThreadLedger &t, std::uint64_t now, ThreadState next, bool possible) {
@@ -119,6 +144,7 @@ private:
             now = t.since_ns;
         }
         const std::uint64_t spent = now - t.since_ns;
+        if (t.request) t.request->add(possible ? spent_as(t.state) : Spent::Unknown, t.since_ns, now);
         if (!possible) {
             t.impossible++;
             t.unknown_ns += spent;
@@ -144,6 +170,7 @@ private:
                                               : ThreadState::Blocked;
         move(*t, e.time_ns, next, t->state == ThreadState::Running);
         if (dead) {
+            abandon_request(*t);
             t->kernel_on_cpu_ns = e.kernel_on_cpu_ns;
             t->kernel_runnable_ns = e.kernel_runnable_ns;
             t->kernel_turns = e.kernel_turns;
@@ -176,7 +203,57 @@ private:
         if (t && t->state != ThreadState::Running) t->impossible++;
     }
 
+    void starts_request(const autopsy_event &e) {
+        ThreadLedger *t = find(e.task);
+        if (!t) return;
+        // It is executing the probe, so it must be running.
+        if (t->state != ThreadState::Running || e.time_ns < t->since_ns) t->impossible++;
+        abandon_request(*t);  // its end was lost
+        OpenRequest r;
+        r.id = e.request_id;
+        r.begin_ns = e.time_ns;
+        r.lost_before = e.lost_so_far;
+        r.impossible_before = t->impossible;
+        t->request = std::move(r);
+    }
+
+    void ends_request(const autopsy_event &e) {
+        ThreadLedger *t = find(e.task);
+        if (!t) return;
+        if (t->state != ThreadState::Running || e.time_ns < t->since_ns) t->impossible++;
+        if (!t->request || t->request->id != e.request_id || e.time_ns < t->request->begin_ns) {
+            broken_requests_++;  // an end without its start
+            abandon_request(*t);
+            return;
+        }
+        requests_++;
+        OpenRequest &r = *t->request;
+        const std::uint64_t end = e.time_ns;
+        if (end - r.begin_ns >= slow_ns_) {
+            // The interval that is still going on belongs to the request up to now.
+            r.add(t->state == ThreadState::Running ? Spent::OnCpu : Spent::Unknown, t->since_ns, end);
+            RequestLedger slow;
+            slow.id = r.id;
+            slow.inner_tid = t->inner_tid;
+            slow.begin_ns = r.begin_ns;
+            slow.end_ns = end;
+            slow.incomplete = e.lost_so_far != r.lost_before;
+            slow.inconsistent = t->impossible != r.impossible_before;
+            slow.intervals = std::move(r.intervals);
+            slow_requests_.push_back(std::move(slow));
+        }
+        t->request.reset();
+    }
+
+    void abandon_request(ThreadLedger &t) {
+        broken_requests_ += t.request.has_value();
+        t.request.reset();
+    }
+
     std::uint32_t tgid_;
+    std::uint64_t slow_ns_;
+    std::vector<RequestLedger> slow_requests_;
+    std::uint64_t requests_ = 0, broken_requests_ = 0;
     std::vector<ThreadLedger> threads_;                         // in order of appearance
     std::unordered_map<std::uint32_t, std::size_t> current_;  // global tid -> index above
     std::uint64_t orphans_ = 0;

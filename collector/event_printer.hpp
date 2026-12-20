@@ -48,6 +48,12 @@ public:
         case EV_EXIT:
             line(e, "EXIT", e.task, "is finishing");
             break;
+        case EV_REQ_START:
+            line(e, "REQ>", e.task, "starts request " + std::to_string(e.request_id));
+            break;
+        case EV_REQ_END:
+            line(e, "<REQ", e.task, "finishes request " + std::to_string(e.request_id));
+            break;
         default:
             line(e, "?", e.task, "unknown event type " + std::to_string(e.type));
         }

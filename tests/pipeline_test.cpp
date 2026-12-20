@@ -99,7 +99,7 @@ void whole_pipeline() {
     constexpr std::uint64_t kRounds = 200'000;
     std::vector<autopsy_event> saved;
     const std::vector<autopsy_event> events = busy_thread(kRounds);
-    const auto p = std::make_unique<autopsy::Pipeline<1 << 20>>(3, &saved);
+    const auto p = std::make_unique<autopsy::Pipeline<1 << 20>>(3, 0, &saved);
     p->start();
     p->set_target(kProcess);
     for (const autopsy_event &e : events) p->offer(e);
@@ -117,7 +117,7 @@ void whole_pipeline() {
 void full_queue_is_counted() {
     // Nobody is reading yet, so only 8 of the 301 events fit.
     const std::vector<autopsy_event> events = busy_thread(100);
-    autopsy::Pipeline<8> p(0, nullptr);
+    autopsy::Pipeline<8> p(0, 0, nullptr);
     p.set_target(kProcess);
     for (const autopsy_event &e : events) p.offer(e);
     p.start();
@@ -127,14 +127,14 @@ void full_queue_is_counted() {
 }
 
 void nothing_arrives() {
-    autopsy::Pipeline<8> p(0, nullptr);
+    autopsy::Pipeline<8> p(0, 0, nullptr);
     p.start();
     p.stop();
     CHECK(p.lost() == 0 && !p.analysis());
 }
 
 void foreign_events_are_counted() {
-    autopsy::Analysis a(kProcess, 0);
+    autopsy::Analysis a(kProcess, 0, 0);
     autopsy_event e{};
     e.type = EV_SWITCH;
     e.task.tid = e.task.tgid = 5;

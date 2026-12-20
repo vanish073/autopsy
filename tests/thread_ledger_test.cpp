@@ -66,9 +66,20 @@ autopsy_event dies(__u64 time, __u32 who, __u32 next = 0) {
     return e;
 }
 
-ThreadLedgers run(const std::vector<autopsy_event> &events) {
-    ThreadLedgers ledgers(kProcess);
+autopsy_event request(autopsy_event_type type, __u64 time, __u32 who, __u64 id, __u64 lost = 0) {
+    autopsy_event e = event(type, time, who);
+    e.request_id = id;
+    e.lost_so_far = lost;
+    return e;
+}
+autopsy_event starts(__u64 time, __u32 who, __u64 id, __u64 lost = 0) { return request(EV_REQ_START, time, who, id, lost); }
+autopsy_event ends(__u64 time, __u32 who, __u64 id, __u64 lost = 0) { return request(EV_REQ_END, time, who, id, lost); }
+
+ThreadLedgers run(const std::vector<autopsy_event> &events, std::uint64_t slow_ns = 0) {
+    ThreadLedgers ledgers(kProcess, slow_ns);
     for (const autopsy_event &e : events) ledgers.add(e);
+    ledgers.finish();
+    for (const autopsy::RequestLedger &r : ledgers.slow_requests()) CHECK(r.balanced() || r.inconsistent);
     // True for every sequence, sane or not: no time is lost or invented.
     for (const ThreadLedger &t : ledgers.threads()) CHECK(t.accounted_ns() == t.lifetime_ns());
     return ledgers;
@@ -139,6 +150,56 @@ void impossible_sequences() {
     CHECK(run({event(static_cast<autopsy_event_type>(99), 0, 900)}).impossible() == 1);
 }
 
+bool spent(const autopsy::RequestLedger &r, __u64 on_cpu, __u64 runnable, __u64 blocked, __u64 unknown) {
+    using autopsy::Spent;
+    return r.spent_ns(Spent::OnCpu) == on_cpu && r.spent_ns(Spent::Runnable) == runnable &&
+           r.spent_ns(Spent::Blocked) == blocked && r.spent_ns(Spent::Unknown) == unknown;
+}
+
+void requests() {
+    // 3 on CPU, 20 blocked, 2 runnable, 5 on CPU. What the thread did before
+    // and after the request is not part of it.
+    auto l = run({exec(0, 900), starts(10, 900, 7), sleeps(13, 900), wake(33, 900), gets_cpu(35, 900),
+                  ends(40, 900, 7), dies(60, 900)});
+    CHECK(l.requests() == 1 && l.broken_requests() == 0 && l.impossible() == 0 && l.slow_requests().size() == 1);
+    const autopsy::RequestLedger &r = l.slow_requests().at(0);
+    CHECK(r.id == 7 && r.total_ns() == 30 && spent(r, 8, 2, 20, 0) && r.trusted() && r.intervals.size() == 4);
+    CHECK(times(l.threads()[0], 38, 2, 20, 0));  // the thread's own ledger is not disturbed
+
+    // Only requests of at least 20 are kept. One of exactly 20 is slow.
+    l = run({exec(0, 900), starts(10, 900, 1), ends(29, 900, 1), starts(30, 900, 2), ends(50, 900, 2), dies(60, 900)}, 20);
+    CHECK(l.requests() == 2 && l.slow_requests().size() == 1 && l.slow_requests()[0].id == 2);
+
+    // Two threads, each with its own request, sharing one CPU.
+    l = run({exec(0, 900), born(1, 901), starts(5, 900, 1), loses_cpu(10, 900, 901), starts(12, 901, 2),
+             loses_cpu(20, 901, 900), ends(25, 900, 1), loses_cpu(26, 900, 901), ends(30, 901, 2), dies(31, 901, 900),
+             dies(32, 900)});
+    CHECK(l.requests() == 2 && l.impossible() == 0 && l.slow_requests().size() == 2);
+    CHECK(spent(l.slow_requests()[0], 10, 10, 0, 0) && spent(l.slow_requests()[1], 12, 6, 0, 0));
+
+    // Something was lost on the machine while request 1 ran, but not during 2.
+    l = run({exec(0, 900), starts(1, 900, 1, 0), ends(2, 900, 1, 4), starts(3, 900, 2, 4), ends(4, 900, 2, 4), dies(5, 900)});
+    CHECK(l.slow_requests().size() == 2);
+    CHECK(l.slow_requests()[0].incomplete && !l.slow_requests()[0].trusted() && l.slow_requests()[1].trusted());
+
+    // A lost WAKEUP inside request 1: its sleep becomes unknown. Request 2 is fine.
+    l = run({exec(0, 900), starts(1, 900, 1), sleeps(2, 900), gets_cpu(9, 900), ends(10, 900, 1), starts(11, 900, 2),
+             ends(12, 900, 2), dies(13, 900)});
+    CHECK(l.slow_requests().size() == 2 && spent(l.slow_requests()[0], 2, 0, 0, 7));
+    CHECK(l.slow_requests()[0].inconsistent && l.slow_requests()[1].trusted());
+
+    // Missing markers: an end without a start, a start without an end, a thread
+    // that dies in the middle, and a recording that stops in the middle.
+    CHECK(run({exec(0, 900), ends(5, 900, 1), dies(9, 900)}).broken_requests() == 1);
+    l = run({exec(0, 900), starts(1, 900, 1), starts(5, 900, 2), ends(8, 900, 2), dies(9, 900)});
+    CHECK(l.broken_requests() == 1 && l.requests() == 1 && spent(l.slow_requests().at(0), 3, 0, 0, 0));
+    CHECK(run({exec(0, 900), starts(1, 900, 1), dies(9, 900)}).broken_requests() == 1);
+    CHECK(run({exec(0, 900), starts(1, 900, 1)}).broken_requests() == 1);
+    // Markers with different ids do not belong together.
+    l = run({exec(0, 900), starts(1, 900, 1), ends(5, 900, 2), dies(9, 900)});
+    CHECK(l.broken_requests() == 2 && l.requests() == 0);
+}
+
 void recordings() {
     char path[] = "/tmp/autopsy-test-XXXXXX";
     close(mkstemp(path));
@@ -172,6 +233,7 @@ int main() {
     two_threads_swap_one_cpu();
     harmless_oddities();
     impossible_sequences();
+    requests();
     recordings();
     if (failures == 0) std::puts("thread_ledger_test: ok");
     return failures == 0 ? 0 : 1;

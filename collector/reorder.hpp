@@ -1,8 +1,9 @@
 // Puts events back in time order.
 //
-// A probe first reserves its place in the ring buffer and then reads the clock.
-// Two CPUs can do that at the same moment, so a record may arrive just before
-// one with an earlier time. This holds each event back until events at least
+// A probe reads the clock and then reserves its place in the ring buffer. Two
+// CPUs can do that at the same moment, and Windows can even pause a CPU between
+// the two steps (bugs.md, B22), so a record may arrive before one with an
+// earlier time. This holds each event back until events at least
 // `window` newer have been seen, and releases them oldest first.
 //
 // An event that turns up after a newer one was already released is "late". It
@@ -20,7 +21,7 @@ namespace autopsy {
 
 class ReorderWindow {
 public:
-    static constexpr std::uint64_t kDefaultWindowNs = 1'000'000;  // 1 ms
+    static constexpr std::uint64_t kDefaultWindowNs = 50'000'000;  // 50 ms
 
     explicit ReorderWindow(std::uint64_t window_ns = kDefaultWindowNs) : window_ns_(window_ns) {}
 

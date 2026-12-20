@@ -1,0 +1,216 @@
+#pragma once
+
+// Prints what was found, and decides whether it can be trusted.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "analysis.hpp"
+#include "clock_skew.hpp"
+#include "event_printer.hpp"
+#include "recording.hpp"
+
+namespace autopsy {
+
+inline double ms(std::uint64_t ns) { return static_cast<double>(ns) / 1e6; }
+
+// Autopsy's number against the kernel's, with a limit of 1%.
+//
+// The kernel has one known bias (bugs.md, B19): after a wakeup it counts the
+// wait for a CPU as CPU time. `bias_ns` is how much of that there can be. A
+// difference is accepted as "explained" only in that direction and only up to
+// that amount. Returns false if the difference is neither small nor explained.
+inline bool compare(bool print, const char *what, std::uint64_t ours, std::uint64_t kernel, double bias_ns) {
+    constexpr double kLimit = 0.01;
+    const double diff = static_cast<double>(ours) - static_cast<double>(kernel);
+    const double slack = kLimit * static_cast<double>(kernel);
+    const bool small = std::fabs(diff) <= slack;
+    const double low = std::fmin(0.0, bias_ns) - slack, high = std::fmax(0.0, bias_ns) + slack;
+    const bool explained = diff >= low && diff <= high;
+    if (print)
+        std::printf("   %-12s %10.3f %10.3f %+9.3f  %s\n", what, ms(ours), ms(kernel), diff / 1e6,
+                    small ? "ok" : explained ? "ok, kernel's known bias (B19)" : "OVER 1%");
+    return small || explained;
+}
+
+inline void print_threads(const ThreadLedgers &ledgers) {
+    std::printf("\nWhere each thread's time went (ms):\n");
+    std::printf("%8s %-15s %10s %10s %10s %10s %8s %7s\n", "thread", "name", "lifetime", "on_cpu", "runnable",
+                "blocked", "unknown", "turns");
+    for (const ThreadLedger &t : ledgers.threads())
+        std::printf("%8u %-15s %10.3f %10.3f %10.3f %10.3f %8.3f %7llu%s\n", t.inner_tid, t.name.c_str(),
+                    ms(t.lifetime_ns()), ms(t.on_cpu_ns), ms(t.runnable_ns), ms(t.blocked_ns), ms(t.unknown_ns),
+                    static_cast<unsigned long long>(t.turns), t.impossible ? "  INCONSISTENT" : "");
+}
+
+// One thread against the kernel's own totals.
+inline bool check_thread(const ThreadLedger &t, bool print) {
+    if (print) std::printf("thread %u %21s %10s %9s\n", t.inner_tid, "autopsy", "kernel", "diff");
+    const auto bias = static_cast<double>(t.after_wakeup_ns);
+    bool ok = compare(print, "on_cpu", t.on_cpu_ns, t.kernel_on_cpu_ns, -bias);
+    ok &= compare(print, "runnable", t.runnable_ns, t.kernel_runnable_ns, bias);
+    // The bias only moves time between the two, so their sum has no excuse.
+    ok &= compare(print, "both", t.on_cpu_ns + t.runnable_ns, t.kernel_on_cpu_ns + t.kernel_runnable_ns, 0);
+    const bool same_turns = t.turns == t.kernel_turns;
+    if (print)
+        std::printf("   %-12s %10llu %10llu %9s  %s\n", "turns", static_cast<unsigned long long>(t.turns),
+                    static_cast<unsigned long long>(t.kernel_turns), "", same_turns ? "ok" : "DIFFERENT");
+    return ok && same_turns;
+}
+
+// All threads against the kernel. Details for every thread if asked, otherwise
+// only for those that disagree.
+inline bool check_threads(const ThreadLedgers &ledgers, bool details) {
+    std::size_t checked = 0, agreeing = 0;
+    std::printf("\nChecked against the kernel's own totals (ms):\n");
+    for (const ThreadLedger &t : ledgers.threads()) {
+        // The main thread is left out: the kernel's totals for it include the
+        // time before the program started.
+        if (!t.from_birth || !t.gone()) continue;
+        const bool ok = check_thread(t, false);
+        if (details || !ok) check_thread(t, true);
+        checked++;
+        agreeing += ok;
+    }
+    std::printf("%zu of %zu threads agree within 1%%\n", agreeing, checked);
+    return agreeing == checked;
+}
+
+inline const char *spent_name(Spent as) {
+    switch (as) {
+    case Spent::OnCpu: return "on CPU";
+    case Spent::Runnable: return "runnable";
+    case Spent::Blocked: return "blocked";
+    default: return "unknown";
+    }
+}
+
+inline void print_request_detail(const RequestLedger &r) {
+    std::printf("\nrequest %llu on thread %u: %.3f ms\n", static_cast<unsigned long long>(r.id), r.inner_tid,
+                ms(r.total_ns()));
+    static constexpr struct {
+        Spent as;
+        const char *meaning;
+    } kLines[] = {{Spent::OnCpu, "doing work"},
+                  {Spent::Runnable, "ready, but waiting for a CPU"},
+                  {Spent::Blocked, "asleep, waiting for something"},
+                  {Spent::Unknown, "not known"}};
+    for (const auto &line : kLines) {
+        const std::uint64_t spent = r.spent_ns(line.as);
+        if (line.as == Spent::Unknown && spent == 0) continue;
+        std::printf("   %-9s %10.3f ms  %5.1f%%   %s\n", spent_name(line.as), ms(spent),
+                    r.total_ns() ? 100.0 * static_cast<double>(spent) / static_cast<double>(r.total_ns()) : 0.0,
+                    line.meaning);
+    }
+    std::printf("   in order:");
+    constexpr std::size_t kShown = 12;
+    for (std::size_t i = 0; i < r.intervals.size() && i < kShown; i++)
+        std::printf("%s %s %.3f", i ? "," : "", spent_name(r.intervals[i].as), ms(r.intervals[i].length_ns()));
+    if (r.intervals.size() > kShown) std::printf(", and %zu more", r.intervals.size() - kShown);
+    std::printf("\n");
+}
+
+inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
+    const std::vector<RequestLedger> &slow = ledgers.slow_requests();
+    std::printf("\n%llu requests, %zu of them slow (%g ms or more)\n",
+                static_cast<unsigned long long>(ledgers.requests()), slow.size(), threshold_ms);
+    if (slow.empty()) return;
+    std::printf("\nWhere each slow request's time went (ms):\n");
+    std::printf("%10s %8s %10s %10s %10s %10s %8s\n", "request", "thread", "total", "on_cpu", "runnable", "blocked",
+                "unknown");
+    const RequestLedger *slowest = &slow.front();
+    for (const RequestLedger &r : slow) {
+        std::printf("%10llu %8u %10.3f %10.3f %10.3f %10.3f %8.3f%s%s\n", static_cast<unsigned long long>(r.id),
+                    r.inner_tid, ms(r.total_ns()), ms(r.spent_ns(Spent::OnCpu)), ms(r.spent_ns(Spent::Runnable)),
+                    ms(r.spent_ns(Spent::Blocked)), ms(r.spent_ns(Spent::Unknown)),
+                    r.incomplete ? "  INCOMPLETE" : "", r.inconsistent || !r.balanced() ? "  INCONSISTENT" : "");
+        if (r.total_ns() > slowest->total_ns()) slowest = &r;
+    }
+    std::printf("\nThe slowest one in detail:");
+    print_request_detail(*slowest);
+}
+
+// For tools/check_requests.py. Returns an empty string, or what went wrong.
+inline std::string write_requests(const std::string &path, const ThreadLedgers &ledgers) {
+    std::FILE *f = std::fopen(path.c_str(), "w");
+    if (!f) return "cannot create " + path;
+    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted\n", f);
+    for (const RequestLedger &r : ledgers.slow_requests())
+        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d\n", static_cast<unsigned long long>(r.id),
+                     r.inner_tid, static_cast<unsigned long long>(r.begin_ns),
+                     static_cast<unsigned long long>(r.end_ns),
+                     static_cast<unsigned long long>(r.spent_ns(Spent::OnCpu)),
+                     static_cast<unsigned long long>(r.spent_ns(Spent::Runnable)),
+                     static_cast<unsigned long long>(r.spent_ns(Spent::Blocked)),
+                     static_cast<unsigned long long>(r.spent_ns(Spent::Unknown)), r.trusted() ? 1 : 0);
+    const bool ok = !std::ferror(f);
+    return std::fclose(f) == 0 && ok ? "" : "cannot write " + path;
+}
+
+// Prints the result. Returns the process exit status: 0 = trustworthy,
+// 3 = the recording cannot be trusted, 4 = it disagrees with the kernel.
+//
+// With requests, the per-thread tables are left out unless `all_threads` is
+// set. The check against the kernel happens either way.
+inline int report(const Recording &recording, const Analysis &analysis, double threshold_ms, bool all_threads) {
+    const ThreadLedgers &ledgers = analysis.ledgers();
+    if (!analysis.first_events().empty()) {
+        EventPrinter printer(stdout, recording.target_tgid);
+        printer.header();
+        for (const autopsy_event &e : analysis.first_events()) printer.print(e);
+    }
+
+    const bool has_requests = ledgers.requests() > 0 || ledgers.broken_requests() > 0;
+    if (!has_requests || all_threads) print_threads(ledgers);
+    const bool agrees = check_threads(ledgers, !has_requests || all_threads);
+    if (has_requests) print_requests(ledgers, threshold_ms);
+
+    std::uint64_t unfinished = 0, unbalanced = 0, untrusted = 0;
+    for (const ThreadLedger &t : ledgers.threads()) {
+        unfinished += !t.gone();
+        unbalanced += t.accounted_ns() != t.lifetime_ns();
+    }
+    for (const RequestLedger &r : ledgers.slow_requests()) untrusted += !r.trusted();
+
+    const ReorderWindow &order = analysis.reorder();
+    const auto line = [](const char *what, std::uint64_t count) {
+        std::printf("   %-34s %llu\n", what, static_cast<unsigned long long>(count));
+    };
+    std::printf("\nHealth of this recording (all but the first line should be 0):\n");
+    line("events received", analysis.events());
+    line("lost: kernel buffer full", recording.lost_in_kernel);
+    line("lost: collector queue full", recording.lost_in_queue);
+    line("lost: probe skipped by the kernel", recording.probes_skipped);
+    line("arrived too late to sort", order.late());
+    line("impossible for the thread's state", ledgers.impossible());
+    line("about other programs", analysis.foreign());
+    line("threads whose end was not seen", unfinished);
+    line("requests missing a start or end", ledgers.broken_requests());
+    line("slow requests not to be trusted", untrusted);
+    std::printf("(%llu arrived out of order and were sorted, at most %.1f us apart; clock skew %+.0f ppm)\n",
+                static_cast<unsigned long long>(order.out_of_order() - order.late()),
+                static_cast<double>(order.worst_ns()) / 1e3, recording.skew_ppm);
+
+    if (recording.lost_anything()) {
+        std::printf("INCOMPLETE: events were lost. Do not use these numbers.\n");
+        return 3;
+    }
+    if (order.late() > 0 || ledgers.impossible() > 0 || analysis.foreign() > 0 || unfinished > 0 ||
+        unbalanced > 0 || ledgers.broken_requests() > 0 || untrusted > 0 || ledgers.threads().empty() ||
+        !skew_acceptable(recording.skew_ppm)) {
+        std::printf("INVALID: do not use these numbers.\n");
+        return 3;
+    }
+    if (!agrees) {
+        std::printf("DISAGREES with the kernel by more than the limit; see above.\n"
+                    "If build/pausecheck reports pauses, the machine was too busy for an exact run.\n");
+        return 4;
+    }
+    return 0;
+}
+
+}  // namespace autopsy

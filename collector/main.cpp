@@ -1,12 +1,18 @@
 // Autopsy's collector: start a program, record its scheduler events,
 // and say where each thread's time went.
 //
-//   sudo build/autopsy [-n count] [-o file] [-b bytes] -- program [args...]
-//   build/autopsy [-n count] -r file         (replay a recording; no root)
+//   sudo build/autopsy [options] [-o file] [-b bytes] -- program [args...]
+//   build/autopsy [options] -r file          (replay a recording; no root)
 //
+//   -t ms      a request is slow if it took at least this long (default 10)
+//   -c file    write the slow requests as a table (CSV)
 //   -n count   also print the first `count` events
+//   -a         with requests: print the table of all threads too
 //   -o file    save the recording
 //   -b bytes   size of the kernel's ring buffer (a power of two, at least 4096)
+//
+// If the program has functions called request_start(id) and request_end(id),
+// Autopsy reports on its slow requests. Otherwise it reports on its threads.
 //
 // The target is started by the collector, after the probes are in place. A
 // thread that was already running would have an unknown state until its first
@@ -19,8 +25,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
-#include <cmath>
+#include <cstdarg>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -31,10 +38,9 @@
 
 #include "autopsy_bpf.skel.h"
 #include "clock_skew.hpp"
-#include "event_printer.hpp"
 #include "pipeline.hpp"
 #include "recording.hpp"
-#include "thread_ledger.hpp"
+#include "report.hpp"
 
 namespace {
 
@@ -136,15 +142,62 @@ bool count_skipped(const autopsy_bpf *skel, std::uint64_t &skipped) {
 
 int usage(const char *self) {
     std::fprintf(stderr,
-                 "usage: sudo %s [-n count] [-o file] [-b bytes] -- program [args...]\n"
-                 "       %s [-n count] -r file\n",
+                 "usage: sudo %s [options] [-o file] [-b bytes] -- program [args...]\n"
+                 "       %s [options] -r file\n"
+                 "options: [-t slow_ms] [-c csv_file] [-n events] [-a]\n",
                  self, self);
     return 2;
 }
 
+// The file execvp() will run for `name`. Empty if there is none.
+std::string find_program(const std::string &name) {
+    if (name.find('/') != std::string::npos) return name;
+    const char *path = std::getenv("PATH");
+    std::string dirs = path ? path : "/usr/bin:/bin";
+    for (std::size_t at = 0; at <= dirs.size();) {
+        const std::size_t end = std::min(dirs.find(':', at), dirs.size());
+        const std::string file = (end == at ? "." : dirs.substr(at, end - at)) + "/" + name;
+        if (access(file.c_str(), X_OK) == 0) return file;
+        at = end + 1;
+    }
+    return "";
+}
+
+int silent(libbpf_print_level, const char *, va_list) { return 0; }
+
+struct LinkDeleter {
+    void operator()(bpf_link *l) const { bpf_link__destroy(l); }
+};
+using Link = std::unique_ptr<bpf_link, LinkDeleter>;
+
+// Attaches the request probes to the target's program file. Both or neither:
+// with only one of them no request could ever be complete. Returns an empty
+// string on success, or why it did not work.
+std::string attach_request_probes(const autopsy_bpf *skel, const std::string &file, Link (&links)[2]) {
+    struct {
+        const bpf_program *program;
+        const char *function;
+    } const probes[2] = {{skel->progs.on_request_start, "request_start"},
+                         {skel->progs.on_request_end, "request_end"}};
+    // A program without these functions is normal, so keep libbpf quiet.
+    const libbpf_print_fn_t print = libbpf_set_print(silent);
+    std::string problem;
+    for (int i = 0; i < 2 && problem.empty(); i++) {
+        LIBBPF_OPTS(bpf_uprobe_opts, options, .func_name = probes[i].function);
+        links[i].reset(bpf_program__attach_uprobe_opts(probes[i].program, -1, file.c_str(), 0, &options));
+        if (!links[i])
+            problem = errno == ENOENT ? "it has no function " + std::string(probes[i].function)
+                                      : std::string(probes[i].function) + ": " + std::strerror(errno);
+    }
+    libbpf_set_print(print);
+    if (!problem.empty()) links[0].reset();
+    return problem;
+}
+
 // Runs the target under the probes. Returns false if nothing usable came out;
 // the reason has then been printed.
-bool record(char **command, std::uint32_t ring_bytes, autopsy::Pipeline<> &pipeline,
+// With `need_requests`, a target without request markers is an error.
+bool record(char **command, std::uint32_t ring_bytes, bool need_requests, autopsy::Pipeline<> &pipeline,
             autopsy::Recording &recording) {
     HeldChild child(command);
     if (child.pid() < 0) {
@@ -178,6 +231,14 @@ bool record(char **command, std::uint32_t ring_bytes, autopsy::Pipeline<> &pipel
         return false;
     }
 
+    Link request_links[2];
+    if (const std::string problem = attach_request_probes(skel.get(), find_program(command[0]), request_links);
+        !problem.empty()) {
+        std::fprintf(stderr, "%s: no request markers (%s)%s\n", command[0], problem.c_str(),
+                     need_requests ? "" : "; reporting on threads only");
+        if (need_requests) return false;
+    }
+
     Reader reader{pipeline, skel.get()};
     std::unique_ptr<ring_buffer, RingDeleter> ring(
         ring_buffer__new(bpf_map__fd(skel->maps.events), on_record, &reader, nullptr));
@@ -203,6 +264,7 @@ bool record(char **command, std::uint32_t ring_bytes, autopsy::Pipeline<> &pipel
     // switch, so give that a moment, then stop the probes and empty the buffer.
     usleep(50'000);
     autopsy_bpf__detach(skel.get());
+    for (Link &link : request_links) link.reset();
     ring_buffer__consume(ring.get());
     pipeline.stop();
 
@@ -223,143 +285,69 @@ bool record(char **command, std::uint32_t ring_bytes, autopsy::Pipeline<> &pipel
     return true;
 }
 
-double ms(std::uint64_t ns) { return static_cast<double>(ns) / 1e6; }
-
-// Autopsy's number against the kernel's, with a limit of 1%.
-//
-// The kernel has one known bias (bugs.md, B19): after a wakeup it counts the
-// wait for a CPU as CPU time. `bias_ns` is how much of that there can be. A
-// difference is accepted as "explained" only in that direction and only up to
-// that amount. Returns false if the difference is neither small nor explained.
-bool compare(const char *what, std::uint64_t ours, std::uint64_t kernel, double bias_ns) {
-    constexpr double kLimit = 0.01;
-    const double diff = static_cast<double>(ours) - static_cast<double>(kernel);
-    const double slack = kLimit * static_cast<double>(kernel);
-    const bool small = std::fabs(diff) <= slack;
-    const double low = std::fmin(0.0, bias_ns) - slack, high = std::fmax(0.0, bias_ns) + slack;
-    const bool explained = diff >= low && diff <= high;
-    std::printf("   %-12s %10.3f %10.3f %+9.3f  %s\n", what, ms(ours), ms(kernel), diff / 1e6,
-                small ? "ok" : explained ? "ok, kernel's known bias (B19)" : "OVER 1%");
-    return small || explained;
-}
-
-// Prints the result. Returns the process exit status: 0 = trustworthy,
-// 3 = the recording cannot be trusted, 4 = it disagrees with the kernel.
-int report(const autopsy::Recording &recording, const autopsy::Analysis &analysis) {
-    const autopsy::ThreadLedgers &ledgers = analysis.ledgers();
-    if (!analysis.first_events().empty()) {
-        autopsy::EventPrinter printer(stdout, recording.target_tgid);
-        printer.header();
-        for (const autopsy_event &e : analysis.first_events()) printer.print(e);
-    }
-
-    std::printf("\nWhere each thread's time went (ms):\n");
-    std::printf("%8s %-15s %10s %10s %10s %10s %8s %7s\n", "thread", "name", "lifetime", "on_cpu", "runnable",
-                "blocked", "unknown", "turns");
-    long unfinished = 0, unbalanced = 0;
-    for (const autopsy::ThreadLedger &t : ledgers.threads()) {
-        std::printf("%8u %-15s %10.3f %10.3f %10.3f %10.3f %8.3f %7llu%s\n", t.inner_tid, t.name.c_str(),
-                    ms(t.lifetime_ns()), ms(t.on_cpu_ns), ms(t.runnable_ns), ms(t.blocked_ns), ms(t.unknown_ns),
-                    static_cast<unsigned long long>(t.turns), t.impossible ? "  INCONSISTENT" : "");
-        unfinished += !t.gone();
-        unbalanced += t.accounted_ns() != t.lifetime_ns();
-    }
-
-    // The main thread is left out: the kernel's totals for it include the time
-    // before the program started.
-    bool agrees = true, compared = false;
-    for (const autopsy::ThreadLedger &t : ledgers.threads()) {
-        if (!t.from_birth || !t.gone()) continue;
-        if (!compared)
-            std::printf("\nChecked against the kernel's own totals (ms):\n   %-12s %10s %10s %9s\n", "",
-                        "autopsy", "kernel", "diff");
-        compared = true;
-        std::printf("thread %u\n", t.inner_tid);
-        const auto bias = static_cast<double>(t.after_wakeup_ns);
-        agrees &= compare("on_cpu", t.on_cpu_ns, t.kernel_on_cpu_ns, -bias);
-        agrees &= compare("runnable", t.runnable_ns, t.kernel_runnable_ns, bias);
-        // The bias only moves time between the two, so their sum has no excuse.
-        agrees &= compare("both", t.on_cpu_ns + t.runnable_ns, t.kernel_on_cpu_ns + t.kernel_runnable_ns, 0);
-        const bool same_turns = t.turns == t.kernel_turns;
-        std::printf("   %-12s %10llu %10llu %9s  %s\n", "turns", static_cast<unsigned long long>(t.turns),
-                    static_cast<unsigned long long>(t.kernel_turns), "", same_turns ? "ok" : "DIFFERENT");
-        agrees &= same_turns;
-    }
-
-    const autopsy::ReorderWindow &order = analysis.reorder();
-    const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-    std::printf("\nHealth of this recording (all but the first line should be 0):\n");
-    std::printf("   %-34s %llu\n", "events received", n(analysis.events()));
-    std::printf("   %-34s %llu\n", "lost: kernel buffer full", n(recording.lost_in_kernel));
-    std::printf("   %-34s %llu\n", "lost: collector queue full", n(recording.lost_in_queue));
-    std::printf("   %-34s %llu\n", "lost: probe skipped by the kernel", n(recording.probes_skipped));
-    std::printf("   %-34s %llu\n", "arrived too late to sort", n(order.late()));
-    std::printf("   %-34s %llu\n", "impossible for the thread's state", n(ledgers.impossible()));
-    std::printf("   %-34s %llu\n", "about other programs", n(analysis.foreign()));
-    std::printf("   %-34s %ld\n", "threads whose end was not seen", unfinished);
-    std::printf("(%llu arrived out of order and were sorted, at most %.1f us apart; clock skew %+.0f ppm)\n",
-                n(order.out_of_order() - order.late()), static_cast<double>(order.worst_ns()) / 1e3,
-                recording.skew_ppm);
-
-    if (recording.lost_anything()) {
-        std::printf("INCOMPLETE: events were lost. Do not use these numbers.\n");
-        return 3;
-    }
-    if (order.late() > 0 || ledgers.impossible() > 0 || analysis.foreign() > 0 || unfinished > 0 ||
-        unbalanced > 0 || ledgers.threads().empty() || !autopsy::skew_acceptable(recording.skew_ppm)) {
-        std::printf("INVALID: do not use these numbers.\n");
-        return 3;
-    }
-    if (!agrees) {
-        std::printf("DISAGREES with the kernel by more than the limit; see above.\n");
-        return 4;
-    }
-    return 0;
-}
-
 }  // namespace
 
 int main(int argc, char **argv) {
     long events_to_print = 0;
     long ring_bytes = 0;  // 0 = the size compiled into the probes
-    std::string save_to, replay_from;
+    double slow_ms = 10;
+    bool slow_given = false, all_threads = false;
+    std::string save_to, replay_from, csv_to;
     int opt;
-    while ((opt = getopt(argc, argv, "+n:o:r:b:")) != -1) {
-        if (opt == 'o') {
-            save_to = optarg;
-        } else if (opt == 'r') {
-            replay_from = optarg;
-        } else if (opt == 'n' || opt == 'b') {
-            char *end = nullptr;
-            const long value = std::strtol(optarg, &end, 10);
-            if (*optarg == '\0' || *end != '\0' || value < 0) return usage(argv[0]);
-            (opt == 'n' ? events_to_print : ring_bytes) = value;
-            if (opt == 'b' && (value < 4096 || value > (1L << 30) || (value & (value - 1)) != 0))
+    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:a")) != -1) {
+        char *end = nullptr;
+        switch (opt) {
+        case 'o': save_to = optarg; break;
+        case 'r': replay_from = optarg; break;
+        case 'c': csv_to = optarg; break;
+        case 'a': all_threads = true; break;
+        case 'n':
+            events_to_print = std::strtol(optarg, &end, 10);
+            if (*optarg == '\0' || *end != '\0' || events_to_print < 0) return usage(argv[0]);
+            break;
+        case 'b':
+            ring_bytes = std::strtol(optarg, &end, 10);
+            if (*optarg == '\0' || *end != '\0' || ring_bytes < 4096 || ring_bytes > (1L << 30) ||
+                (ring_bytes & (ring_bytes - 1)) != 0)
                 return usage(argv[0]);
-        } else {
-            return usage(argv[0]);
+            break;
+        case 't':
+            slow_ms = std::strtod(optarg, &end);
+            slow_given = true;
+            if (*optarg == '\0' || *end != '\0' || !(slow_ms >= 0 && slow_ms <= 1e9)) return usage(argv[0]);
+            break;
+        default: return usage(argv[0]);
         }
     }
     const bool has_command = optind < argc;
     if (has_command == !replay_from.empty() || (!replay_from.empty() && !save_to.empty())) return usage(argv[0]);
 
     const auto keep_first = static_cast<std::size_t>(events_to_print);
+    const auto slow_ns = static_cast<std::uint64_t>(slow_ms * 1e6);
+    // Both a live run and a replay end here.
+    const auto finish = [&](const autopsy::Recording &recording, const autopsy::Analysis &analysis) {
+        const int status = autopsy::report(recording, analysis, slow_ms, all_threads);
+        if (csv_to.empty()) return status;
+        const std::string problem = autopsy::write_requests(csv_to, analysis.ledgers());
+        if (!problem.empty()) std::fprintf(stderr, "%s\n", problem.c_str());
+        return problem.empty() ? status : 1;
+    };
     autopsy::Recording recording;
     if (!has_command) {
         if (const std::string problem = autopsy::load_recording(replay_from, recording); !problem.empty()) {
             std::fprintf(stderr, "%s\n", problem.c_str());
             return 1;
         }
-        autopsy::Analysis analysis(recording.target_tgid, keep_first);
+        autopsy::Analysis analysis(recording.target_tgid, keep_first, slow_ns);
         for (const autopsy_event &e : recording.events) analysis.add(e);
         analysis.finish();
-        return report(recording, analysis);
+        return finish(recording, analysis);
     }
 
     // The queue inside is several megabytes: too big for the stack.
     const auto pipeline =
-        std::make_unique<autopsy::Pipeline<>>(keep_first, save_to.empty() ? nullptr : &recording.events);
-    if (!record(argv + optind, static_cast<std::uint32_t>(ring_bytes), *pipeline, recording)) return 1;
+        std::make_unique<autopsy::Pipeline<>>(keep_first, slow_ns, save_to.empty() ? nullptr : &recording.events);
+    if (!record(argv + optind, static_cast<std::uint32_t>(ring_bytes), slow_given, *pipeline, recording)) return 1;
     if (!save_to.empty()) {
         if (const std::string problem = autopsy::save_recording(save_to, recording); !problem.empty()) {
             std::fprintf(stderr, "%s\n", problem.c_str());
@@ -371,5 +359,5 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(recording.lost_in_kernel));
         return 3;
     }
-    return report(recording, *pipeline->analysis());
+    return finish(recording, *pipeline->analysis());
 }

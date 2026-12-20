@@ -89,6 +89,10 @@ target_link_libraries(pattern PRIVATE Threads::Threads)
 add_executable(clockcheck tools/clockcheck.cpp)
 target_include_directories(clockcheck PRIVATE common)
 
+# Preflight for benchmarks: is Windows taking CPUs away?
+add_executable(pausecheck tools/pausecheck.cpp)
+target_link_libraries(pausecheck PRIVATE Threads::Threads)
+
 # ---- Shift 2: the scheduler probes and the collector -----------------------
 bpf_object(autopsy_bpf bpf/autopsy.bpf.c)
 add_executable(autopsy collector/main.cpp)

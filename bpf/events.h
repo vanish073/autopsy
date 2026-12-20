@@ -18,6 +18,8 @@ enum autopsy_event_type {
 	EV_SWITCH,    // `task` left the CPU and `other` got it
 	EV_WAKEUP,    // `task` became runnable; see `other` below
 	EV_EXIT,      // `task` is finishing; one last EV_SWITCH follows
+	EV_REQ_START, // `task` begins to handle request `request_id`
+	EV_REQ_END,   // `task` is done with request `request_id`
 };
 
 // The kernel's state bit for a thread that will never run again.
@@ -53,12 +55,25 @@ struct autopsy_event {
 	__u8 runnable;     // EV_SWITCH: 1 = `task` is still on the run queue
 	__u8 pad[6];
 
-	// EV_SWITCH, only when `task` leaves for good: the kernel's own totals for
-	// the thread's whole life, the same counters /proc/<tid>/schedstat shows.
-	// Autopsy never computes with them. They are there to check it against.
-	__u64 kernel_on_cpu_ns;
-	__u64 kernel_runnable_ns;
-	__u64 kernel_turns;
+	union {
+		// EV_SWITCH, only when `task` leaves for good: the kernel's own
+		// totals for the thread's whole life, the same counters
+		// /proc/<tid>/schedstat shows. Autopsy never computes with them.
+		// They are there to check it against.
+		struct {
+			__u64 kernel_on_cpu_ns;
+			__u64 kernel_runnable_ns;
+			__u64 kernel_turns;
+		};
+		// EV_REQ_START, EV_REQ_END.
+		struct {
+			__u64 request_id;
+			// Events lost on the whole machine so far. If this differs
+			// between start and end, something was lost while the
+			// request was running, and its ledger cannot be trusted.
+			__u64 lost_so_far;
+		};
+	};
 };
 
 #endif

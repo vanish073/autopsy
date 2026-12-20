@@ -30,6 +30,8 @@ found out, is part of the record.
 | B18 | ThreadSanitizer hung instead of reporting a mistake it had found | tool | fixed | 2026-12-19, Shift 3 |
 | B19 | After a wakeup, the kernel counts the wait for a CPU as CPU time | env | accepted | 2026-12-19, Shift 4 |
 | B20 | Autopsy misses about 1 µs per turn | ours | open | 2026-12-19, Shift 4 |
+| B21 | The first requests look up to 1.2 ms longer than they were | ours | accepted | 2026-12-19, Shift 7 |
+| B22 | Windows pauses the virtual CPUs, and Linux cannot see it | env | open | 2026-12-19, Shift 7 |
 
 ---
 
@@ -190,4 +192,22 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Size:** a median of 1.02 µs per turn, always about the same, so it matters only when threads run very briefly. On `solo` and `contend` the total is off by at most 0.04%.
 - **Shift 5, under heavy load:** `storm 4 2000` (8 threads, about 15,000 turns each in 2 s) lost no events and every turn count was equal, but CPU plus runnable time was 0.4 to 0.8 µs per turn short. That put 7 of 8 threads over the limit, the worst at 1.28%.
 - **Likely cause, not proven:** the probe runs slightly after the kernel has taken its own timestamp for the same wakeup.
+- **Improved in Shift 7:** the probes read the clock only after reserving buffer space, which takes time when several CPUs do it at once. They now read it first. In three alternating pairs of runs on the testbed server the median error fell from 1.4–2.3 to 0.8–1.4 µs per turn, and under `storm` the worst thread went from 1.04% to 0.35%.
+- **What is left:** 1 to 2.5 µs per turn, depending on how fast the machine happens to run. A server thread runs only about 0.3 ms per turn, so it can still land near 1% on a noisy machine.
 - **To do:** revisit in Shift 13, with the overhead work.
+
+## B21 — The first requests look up to 1.2 ms longer than they were
+
+- **Symptom:** over 5,000 requests Autopsy's totals were a median of 5 µs longer than the server's. Request 0 was 1.24 ms longer and request 1 was 0.64 ms longer; 14 others were 0.1 to 0.35 ms longer.
+- **Where it sits:** for the first two, nearly all of it lies between Autopsy's start event and the server starting its own stopwatch, so inside the probe call itself.
+- **Likely cause, not proven:** the kernel sets up memory for a uprobe the first time a process hits it, and the code after it runs for the first time too. The smaller ones look like ordinary interruptions landing in that gap.
+- **Decision:** accepted. It is time the thread really spent, but Autopsy caused part of it. Requests of 10 ms or more stayed within 0.2%. Benchmarks should ignore the first second (Shift 12).
+
+## B22 — Windows pauses the virtual CPUs, and Linux cannot see it
+
+- **Symptom:** with the testbed server, some runs ended with DISAGREES. In the worst, 13 of 32 threads differed from the kernel by more than 1%, some by 30 ms. In that run threads waited up to 99 ms for a CPU on a nearly idle machine, mostly within about 2 seconds, and events were up to 4 ms out of place.
+- **Cause:** WSL2 is a virtual machine. When Windows wants a processor it stops one of ours. `build/pausecheck`, which only reads the clock, saw jumps of up to 12 ms that Linux had no part in: 12 to 14% of all CPU time while it kept every CPU busy, 2 to 11% at a quieter time, and 29% just after the computer woke from sleep. (It keeps every CPU busy itself, so a lighter program should lose less; not measured.)
+- **Why the kernel and Autopsy then differ:** they read the clock a moment apart. If the pause falls in between, one counts it as running and the other as waiting.
+- **What Autopsy does:** it compares with the kernel on every run and says DISAGREES. The requests themselves still matched the server's truth file in every run where both were recorded.
+- **To do:** Shifts 12 and 13 must run `pausecheck` first, close other Windows programs, repeat runs and use medians. The machine should be plugged in.
+- **Lesson:** the check against the kernel found this. The request numbers alone looked fine.

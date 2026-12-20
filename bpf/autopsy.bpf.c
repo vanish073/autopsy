@@ -1,6 +1,6 @@
-// Autopsy's kernel side. Shift 2: the scheduler probes.
+// Autopsy's kernel side: the scheduler probes and the request probes.
 //
-// Every probe here runs for EVERY thread on the machine, so each one first
+// The scheduler probes run for EVERY thread on the machine, so each one first
 // asks "is this my target?" and returns at once if not.
 
 #include "vmlinux.h"
@@ -64,8 +64,12 @@ static __always_inline __u32 inner_tid(struct task_struct *task)
 
 // Reserve a record in the ring buffer. Every reserved record must be submitted;
 // the verifier refuses a program that could forget one.
+//
+// The clock is read first. Reserving can take microseconds when several CPUs do
+// it at once, and that would count as time the thread did not spend (B20).
 static __always_inline struct autopsy_event *new_event(__u32 type)
 {
+	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 
 	if (!e) {
@@ -74,7 +78,7 @@ static __always_inline struct autopsy_event *new_event(__u32 type)
 	}
 	// Reserved memory holds leftovers from older records.
 	__builtin_memset(e, 0, sizeof(*e));
-	e->time_ns = bpf_ktime_get_ns();
+	e->time_ns = now;
 	e->type = type;
 	e->cpu = bpf_get_smp_processor_id();
 	return e;
@@ -182,9 +186,9 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 
 	if (!is_target(task))
 		return 0;
+	e = new_event(EV_WAKEUP);
 	tid = task->pid;
 	waker = bpf_map_lookup_elem(&wakers, &tid);
-	e = new_event(EV_WAKEUP);
 	if (e) {
 		describe(&e->task, task);
 		if (waker)
@@ -208,6 +212,40 @@ int BPF_PROG(on_exit, struct task_struct *task)
 	describe(&e->task, task);
 	bpf_ringbuf_submit(e, 0);
 	return 0;
+}
+
+// ---- request boundaries ----------------------------------------------------
+// The collector attaches these two to request_start(id) and request_end(id) in
+// the target's own program file. A uprobe replaces the function's first
+// instruction with a trap, so each call costs a trip into the kernel.
+static __always_inline int request_event(__u32 type, __u64 id)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct autopsy_event *e;
+
+	// Another process may be running the same program file.
+	if (!is_target(task))
+		return 0;
+	e = new_event(type);
+	if (!e)
+		return 0;
+	describe(&e->task, task);
+	e->request_id = id;
+	e->lost_so_far = dropped;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(on_request_start, __u64 id)
+{
+	return request_event(EV_REQ_START, id);
+}
+
+SEC("uprobe")
+int BPF_UPROBE(on_request_end, __u64 id)
+{
+	return request_event(EV_REQ_END, id);
 }
 
 char LICENSE[] SEC("license") = "GPL";

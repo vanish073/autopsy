@@ -37,7 +37,7 @@ struct RecordingHeader {
 static_assert(sizeof(RecordingHeader) == 64 && std::is_trivially_copyable_v<RecordingHeader>);
 
 inline constexpr char kRecordingMagic[8] = {'A', 'U', 'T', 'O', 'P', 'S', 'Y', '\n'};
-inline constexpr std::uint32_t kRecordingVersion = 2;
+inline constexpr std::uint32_t kRecordingVersion = 3;
 
 // Both return an empty string on success, or what went wrong.
 inline std::string save_recording(const std::string &path, const Recording &r) {

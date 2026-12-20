@@ -260,12 +260,14 @@ atomic indices on separate cache lines. If it is full the reader counts a drop
 ### 5.2 Reorder window
 
 Records from different CPUs can land in the ring buffer slightly out of
-timestamp order (the timestamp is taken a moment before the slot is reserved).
+timestamp order (the timestamp is taken a moment before the slot is reserved,
+and Windows can pause a virtual CPU in between).
 The aggregator holds events in a min-heap and releases those older than
-`newest timestamp − window` (start with 1 ms). An event that arrives older
+`newest timestamp − window` (50 ms; it only delays the analysis, not the
+target). An event that arrives older
 than what was already released is counted as `late`; a healthy run has zero.
-Measured in Shift 5 under heavy load: about 1 event in 1,000 arrived out of
-order, at most 0.12 ms, so the 1 ms window has room to spare.
+Measured under heavy load (Shift 7): about 1 event in 100 arrived out of order,
+at most 1.6 ms. On a machine disturbed by Windows, 4 ms was seen.
 
 ### 5.3 The state machine
 
@@ -334,7 +336,8 @@ the evidence supports "held by".
 
 ### 5.6 Tail-based retention
 
-While a request is open the aggregator keeps its interval list. At `REQ_END`:
+Requests of at least `-t` milliseconds are slow (default 10). While a request
+is open the aggregator keeps its interval list. At `REQ_END`:
 faster than the threshold → update summary counters and free the list; slower
 → emit ledger and trace. A `REQ_START` on a thread that already has an open
 request means the `REQ_END` was lost: the old one is counted as lost.
