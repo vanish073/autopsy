@@ -96,7 +96,6 @@ void normal_life() {
     CHECK(l.threads().size() == 1 && l.impossible() == 0);
     const ThreadLedger &t = l.threads()[0];
     CHECK(times(t, 15, 4, 20, 0));
-    CHECK(t.after_wakeup_ns == 4);  // 3 after being born, 1 after waking
     CHECK(t.turns == 2 && t.gone() && t.from_birth && t.lifetime_ns() == 39);
     CHECK(t.kernel_on_cpu_ns == 7 && t.kernel_runnable_ns == 8 && t.kernel_turns == 9);
 }
@@ -107,8 +106,6 @@ void two_threads_swap_one_cpu() {
     CHECK(l.threads().size() == 2 && l.impossible() == 0);
     CHECK(times(l.threads()[0], 30, 30, 0, 0) && !l.threads()[0].from_birth && l.threads()[0].turns == 2);
     CHECK(times(l.threads()[1], 35, 20, 0, 0) && l.threads()[1].turns == 2);
-    // Waits that began by losing the CPU are not wakeup waits.
-    CHECK(l.threads()[0].after_wakeup_ns == 0 && l.threads()[1].after_wakeup_ns == 10);
 }
 
 void harmless_oddities() {
@@ -442,20 +439,53 @@ void network() {
 
 // The comparison with the kernel: what it accepts, and what it must not.
 void kernel_check() {
-    const auto agrees = [](__u64 cpu, __u64 runnable, __u64 after_wakeup, __u64 kernel_cpu, __u64 kernel_runnable) {
+    const auto agrees = [](__u64 cpu, __u64 runnable, __s64 short_cpu, __s64 short_runnable, __u64 kernel_cpu,
+                           __u64 kernel_runnable) {
         autopsy::ThreadLedger t;
-        t.on_cpu_ns = cpu, t.runnable_ns = runnable, t.after_wakeup_ns = after_wakeup;
+        t.on_cpu_ns = cpu, t.runnable_ns = runnable;
+        t.kernel_short_on_cpu_ns = short_cpu, t.kernel_short_runnable_ns = short_runnable;
         t.kernel_on_cpu_ns = kernel_cpu, t.kernel_runnable_ns = kernel_runnable;
         return autopsy::check_thread(t, false);
     };
-    CHECK(agrees(100'000, 5'000, 0, 100'000, 5'000));
-    CHECK(agrees(95'000, 5'000, 5'000, 100'000, 0));       // the kernel's habit (B19)
-    CHECK(agrees(95'000, 5'000, 4'900, 100'000, 0));       // the same, 0.1% past it
-    CHECK(!agrees(95'000, 5'000, 3'000, 100'000, 0));      // 2% more than the habit explains
-    CHECK(!agrees(95'000, 5'000, 0, 100'000, 0));          // not explained at all
-    CHECK(!agrees(100'000, 0, 5'000, 95'000, 5'000));      // the habit, but the wrong way round
-    CHECK(!agrees(93'000, 5'000, 5'000, 100'000, 0));      // 2% of the time is missing
-    CHECK(!agrees(97'000, 5'000, 5'000, 100'000, 0));      // 2% too much
+    CHECK(agrees(100'000, 5'000, 0, 0, 100'000, 5'000));
+    CHECK(agrees(95'000, 5'000, -5'000, 5'000, 100'000, 0));    // a turn booked from the wakeup (B19)
+    CHECK(agrees(105'000, 0, 5'000, 0, 100'000, 0));            // the end of a turn booked too early (B37)
+    CHECK(!agrees(95'000, 5'000, -3'000, 3'000, 100'000, 0));   // 2% more than that explains
+    CHECK(!agrees(95'000, 5'000, 0, 0, 100'000, 0));            // not explained at all
+    CHECK(!agrees(100'000, 0, -5'000, 5'000, 95'000, 5'000));   // the wrong way round
+    CHECK(!agrees(100'000, 0, 5'000, 0, 100'000, 0));           // equal although it should not be
+    CHECK(!agrees(93'000, 5'000, -5'000, 5'000, 100'000, 0));   // 2% of the time is missing
+}
+
+// The clocks may be any distance apart; only changes of the distance count, and
+// only big ones. Here it passes zero, where the 32 bits wrap around.
+void late_bookkeeping() {
+    const auto lag = [](autopsy_event e, __s32 lag, __s32 other_lag = 0) {
+        e.kernel_lag_ns = static_cast<__u32>(lag);
+        if (e.type == EV_SWITCH) e.other_lag_ns = static_cast<__u32>(other_lag);
+        return e;
+    };
+    const auto l = run({lag(born(0, 901), -20'000), lag(gets_cpu(50'000, 901), 777, 10'000),          // waited: 30 us more
+                        lag(loses_cpu(100'000, 901, 800), 200'000), lag(gets_cpu(400'000, 901), 777, -20'000),  // turn: 190 more
+                        lag(sleeps(500'000, 901), -16'000), lag(wake(600'000, 901), -20'000),         // turn: 4 more, too little
+                        lag(gets_cpu(650'000, 901), 777, 20'000), lag(dies(900'000, 901), -20'000)});  // 40 more, then 40 less
+    CHECK(l.impossible() == 0 && l.threads().size() == 1);
+    CHECK(l.threads().at(0).kernel_short_on_cpu_ns == 190'000 - 40'000);
+    CHECK(l.threads().at(0).kernel_short_runnable_ns == 30'000 - 220'000 + 40'000);
+
+    // After a wakeup small amounts count too (2 us), but never more than the wait
+    // (3 us, not 9). After losing the CPU small ones do not.
+    const auto small = run({lag(born(0, 901), 0), lag(gets_cpu(50'000, 901), 0, 2'000), lag(sleeps(60'000, 901), 0),
+                            lag(wake(70'000, 901), 0), lag(gets_cpu(73'000, 901), 0, 9'000),
+                            lag(loses_cpu(80'000, 901, 800), 0), lag(gets_cpu(90'000, 901), 0, 4'000),
+                            lag(dies(99'000, 901), 4'000)});
+    CHECK(small.threads().at(0).kernel_short_runnable_ns == 2'000 + 3'000);
+    CHECK(small.threads().at(0).kernel_short_on_cpu_ns == -2'000 - 3'000);
+
+    // The wakeup itself was booked 70 us late: the kernel's wait is longer.
+    const auto wakeup = run({lag(born(0, 901), 70'000), lag(gets_cpu(50'000, 901), 0, 0), lag(dies(60'000, 901), 0)});
+    CHECK(wakeup.threads().at(0).kernel_short_runnable_ns == -70'000);
+    CHECK(wakeup.threads().at(0).kernel_short_on_cpu_ns == 0);
 }
 
 void recordings() {
@@ -496,6 +526,7 @@ int main() {
     waits_for_cpu();
     network();
     kernel_check();
+    late_bookkeeping();
     recordings();
     if (failures == 0) std::puts("thread_ledger_test: ok");
     return failures == 0 ? 0 : 1;

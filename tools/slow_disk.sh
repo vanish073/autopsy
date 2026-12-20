@@ -16,7 +16,18 @@ name=autopsy-slow
 
 down() {
     if mountpoint -q "$mount_point"; then umount "$mount_point"; fi
-    if dmsetup info "$name" >/dev/null 2>&1; then dmsetup remove --retry "$name"; fi
+    # A system service that started meanwhile can have its own view of the disk and
+    # keep it busy until it ends (bugs.md, B43). Wait for it, up to 3 minutes.
+    tries=0
+    while dmsetup info "$name" >/dev/null 2>&1 && ! dmsetup remove "$name" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ $tries -eq 1 ]; then echo "something still uses the slow disk, waiting for it" >&2; fi
+        if [ $tries -ge 90 ]; then
+            echo "still in use; nothing more was removed, try '$0 down' again later" >&2
+            return 1
+        fi
+        sleep 2
+    done
     for device in $(losetup -j "$image" -O NAME -n 2>/dev/null); do losetup -d "$device"; done
     rm -f "$image"
     if [ -d "$mount_point" ]; then rmdir "$mount_point"; fi

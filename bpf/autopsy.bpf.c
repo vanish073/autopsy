@@ -316,6 +316,7 @@ int BPF_PROG(on_wakeup_new, struct task_struct *task)
 	describe(&e->task, task);
 	describe(&e->other, bpf_get_current_task_btf());
 	e->inner_tid = inner_tid(task);
+	e->kernel_lag_ns = now - task->sched_info.last_queued;
 	send(e);
 	return 0;
 }
@@ -347,6 +348,8 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 	describe(&e->task, prev);
 	describe(&e->other, next);
 	e->prev_state = prev_state;
+	e->kernel_lag_ns = now - prev->se.exec_start;
+	e->other_lag_ns = now - next->se.exec_start;
 	e->preempt = preempt;
 	// "Did it go to sleep?" is answered by the run queue, not by prev_state.
 	// A thread about to sleep that has a signal waiting keeps running, yet
@@ -409,6 +412,7 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 	if (e) {
 		describe(&e->task, task);
 		describe_queue(e, task, task->thread_info.cpu);
+		e->kernel_lag_ns = now - task->sched_info.last_queued;
 		e->call.number = AUTOPSY_NO_CALL;
 		if (waker) {
 			e->other = waker->task;

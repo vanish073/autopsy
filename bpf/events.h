@@ -65,7 +65,8 @@ struct autopsy_peer {
 struct autopsy_event {
 	__u64 time_ns;  // bpf_ktime_get_ns(), the same clock as CLOCK_MONOTONIC
 	__u32 type;     // enum autopsy_event_type
-	__u32 cpu;
+	__u16 cpu;
+	__u16 prev_state;  // EV_SWITCH: raw kernel state bits of `task`
 
 	struct autopsy_task task;
 	// EV_SWITCH: the thread that got the CPU.
@@ -76,8 +77,15 @@ struct autopsy_event {
 	//            or the waker is unknown if comm is empty.
 	struct autopsy_task other;
 
-	__u32 inner_tid;   // EV_EXEC, EV_NEW: `task`'s id as seen inside WSL
-	__u32 prev_state;  // EV_SWITCH: raw kernel state bits of `task`
+	// The kernel sometimes books a change at an older time than it happened
+	// (bugs.md, B37). These are our time minus the kernel's, lowest 32 bits. The
+	// two clocks start at different points, so only the difference between two of
+	// them means anything. Used for nothing but the check against the kernel.
+	__u32 kernel_lag_ns;  // EV_SWITCH, EV_WAKEUP, EV_NEW: for `task`
+	union {
+		__u32 other_lag_ns;  // EV_SWITCH: for `other`
+		__u32 inner_tid;     // EV_EXEC, EV_NEW: `task`'s id as seen inside WSL
+	};
 	// EV_SWITCH: 1 = interrupted while running kernel code. A thread whose turn
 	// ends while it runs its own code has 0, so 0 does not mean it volunteered.
 	__u8 preempt;

@@ -39,12 +39,17 @@ struct ThreadLedger {
     bool from_birth = false;  // false for the main thread: it existed before exec
 
     ThreadState state = ThreadState::Running;
-    bool woken = false;          // RUNNABLE because of a wakeup, not a lost CPU
     std::uint64_t start_ns = 0;  // when we first knew its state
     std::uint64_t since_ns = 0;  // when the current state began
 
     std::uint64_t on_cpu_ns = 0, runnable_ns = 0, blocked_ns = 0, unknown_ns = 0;
-    std::uint64_t after_wakeup_ns = 0;    // the part of runnable_ns spent between a wakeup and the next CPU
+    // The kernel sometimes books a change at an older time than it happened
+    // (bugs.md, B37). How much longer our times should be than the kernel's
+    // because of that. Only for the check against the kernel.
+    std::int64_t kernel_short_on_cpu_ns = 0, kernel_short_runnable_ns = 0;
+    std::uint32_t usual_lag_ns = 0;       // between the two clocks, see autopsy_event
+    std::int64_t booked_late_ns = 0;      // how late the kernel booked the last change
+    bool woken = false;                   // RUNNABLE because of a wakeup, not a lost CPU
     std::uint64_t turns = 0;              // times it was given a CPU
     std::uint64_t impossible = 0;         // events that could not follow the previous one
     std::uint64_t redundant_wakeups = 0;  // woken while already awake; harmless
@@ -246,6 +251,7 @@ private:
         t.name = e.task.comm;
         t.from_birth = from_birth;
         t.state = state;
+        t.usual_lag_ns = e.kernel_lag_ns;
         t.woken = state == ThreadState::Runnable;  // being born counts as a wakeup
         t.start_ns = t.since_ns = e.time_ns;
         t.turns = state == ThreadState::Running ? 1 : 0;
@@ -288,13 +294,39 @@ private:
             t.on_cpu_ns += spent;
         } else if (t.state == ThreadState::Runnable) {
             t.runnable_ns += spent;
-            if (t.woken) t.after_wakeup_ns += spent;
         } else {
             t.blocked_ns += spent;
         }
         t.state = next;
         t.since_ns = now;
         t.woken = false;
+    }
+
+    // Called before each change of state: at what (older) time did the kernel
+    // book it? `late` is measured from the last wakeup, so it is negative if that one
+    // was booked late as well.
+    static void compare_clocks(ThreadLedger &t, std::uint64_t now, std::uint32_t lag_ns) {
+        constexpr std::int64_t kSmall = 5'000;
+        if (t.state == ThreadState::Blocked) {
+            t.usual_lag_ns = lag_ns;
+            t.booked_late_ns = 0;
+            return;
+        }
+        std::int64_t late = static_cast<std::int32_t>(lag_ns - t.usual_lag_ns);
+        if (t.state == ThreadState::Runnable && t.woken && late > 0) {
+            // Here the kernel books the start at the wakeup (B19): any amount is
+            // possible, but not more than the whole wait.
+            late = std::min(late, now > t.since_ns ? static_cast<std::int64_t>(now - t.since_ns) : 0);
+        } else if (late > -kSmall && late < kSmall) {
+            // Not put down to the kernel: our own mistakes were of that size
+            // (B20, B29), and the check must go on finding those.
+            t.usual_lag_ns = lag_ns;
+            late = 0;
+        }
+        const std::int64_t longer = late - t.booked_late_ns;
+        t.booked_late_ns = late;
+        if (t.state == ThreadState::Running) t.kernel_short_on_cpu_ns += longer;
+        if (t.state == ThreadState::Runnable) t.kernel_short_runnable_ns += longer;
     }
 
     void leaves_cpu(const autopsy_event &e) {
@@ -314,6 +346,7 @@ private:
         const ThreadState next = dead         ? ThreadState::Gone
                                  : e.runnable ? ThreadState::Runnable
                                               : ThreadState::Blocked;
+        compare_clocks(*t, e.time_ns, e.kernel_lag_ns);
         move(*t, e.time_ns, next, t->state == ThreadState::Running);
         if (next == ThreadState::Runnable) joins_queue(*t, e.cpu, t->since_ns);
         if (dead) {
@@ -328,6 +361,7 @@ private:
         ThreadLedger *t = find(e.other);
         if (!t) return;
         if (t->state == ThreadState::Blocked) stops_waiting(*t);  // its wakeup was lost
+        compare_clocks(*t, e.time_ns, e.other_lag_ns);
         move(*t, e.time_ns, ThreadState::Running, t->state == ThreadState::Runnable);
         t->turns++;
     }
@@ -340,6 +374,7 @@ private:
         if (t->state == ThreadState::Blocked) {
             BlockedOn why = explain(*t, e);
             if (t->request && e.time_ns >= t->since_ns) t->request->add_blocked(std::move(why));
+            compare_clocks(*t, e.time_ns, e.kernel_lag_ns);
             move(*t, e.time_ns, ThreadState::Runnable, true);
             t->woken = true;
             joins_queue(*t, e.queue_cpu, t->since_ns);

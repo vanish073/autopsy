@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -22,22 +23,22 @@ inline double ms(std::uint64_t ns) { return static_cast<double>(ns) / 1e6; }
 // thread's CPU and runnable time together: 1% of the line itself would be next
 // to nothing for a thread that the kernel says hardly waited (bugs.md, B24).
 //
-// The kernel has one known bias (bugs.md, B19): after a wakeup it counts the
-// wait for a CPU as CPU time. `bias_ns` is how much of that there can be. A
-// difference is accepted as "explained" only in that direction and only up to
-// that amount. Returns false if the difference is neither small nor explained.
+// The kernel sometimes books a change at an older time than it happened; the
+// probes measure how much older (bugs.md, B19 and B37). `kernel_short_ns` is how
+// much longer our time has to be because of that. What is left must be small.
 inline bool compare(bool print, const char *what, std::uint64_t ours, std::uint64_t kernel, std::uint64_t whole_ns,
-                    double bias_ns) {
+                    std::int64_t kernel_short_ns) {
     constexpr double kLimit = 0.01;
     const double diff = static_cast<double>(ours) - static_cast<double>(kernel);
+    const double left = diff - static_cast<double>(kernel_short_ns);
     const double slack = kLimit * static_cast<double>(whole_ns);
-    const bool small = std::fabs(diff) <= slack;
-    const double low = std::fmin(0.0, bias_ns) - slack, high = std::fmax(0.0, bias_ns) + slack;
-    const bool explained = diff >= low && diff <= high;
-    if (print)
-        std::printf("   %-12s %10.3f %10.3f %+9.3f  %s\n", what, ms(ours), ms(kernel), diff / 1e6,
-                    small ? "ok" : explained ? "ok, kernel's known bias (B19)" : "OVER 1%");
-    return small || explained;
+    const bool ok = std::fabs(left) <= slack;
+    if (print) {
+        std::printf("   %-12s %10.3f %10.3f %+9.3f  ", what, ms(ours), ms(kernel), diff / 1e6);
+        if (!ok) std::printf("OVER 1%%: the kernel's late bookkeeping explains %+.3f\n", static_cast<double>(kernel_short_ns) / 1e6);
+        else std::puts(std::fabs(diff) <= slack ? "ok" : "ok, the kernel booked it late (B37)");
+    }
+    return ok;
 }
 
 inline void print_threads(const ThreadLedgers &ledgers) {
@@ -53,12 +54,11 @@ inline void print_threads(const ThreadLedgers &ledgers) {
 // One thread against the kernel's own totals.
 inline bool check_thread(const ThreadLedger &t, bool print) {
     if (print) std::printf("thread %u %21s %10s %9s\n", t.inner_tid, "autopsy", "kernel", "diff");
-    const auto bias = static_cast<double>(t.after_wakeup_ns);
     const std::uint64_t whole = t.kernel_on_cpu_ns + t.kernel_runnable_ns;
-    bool ok = compare(print, "on_cpu", t.on_cpu_ns, t.kernel_on_cpu_ns, whole, -bias);
-    ok &= compare(print, "runnable", t.runnable_ns, t.kernel_runnable_ns, whole, bias);
-    // The bias only moves time between the two, so their sum has no excuse.
-    ok &= compare(print, "both", t.on_cpu_ns + t.runnable_ns, whole, whole, 0);
+    bool ok = compare(print, "on_cpu", t.on_cpu_ns, t.kernel_on_cpu_ns, whole, t.kernel_short_on_cpu_ns);
+    ok &= compare(print, "runnable", t.runnable_ns, t.kernel_runnable_ns, whole, t.kernel_short_runnable_ns);
+    ok &= compare(print, "both", t.on_cpu_ns + t.runnable_ns, whole, whole,
+                  t.kernel_short_on_cpu_ns + t.kernel_short_runnable_ns);
     const bool same_turns = t.turns == t.kernel_turns;
     if (print)
         std::printf("   %-12s %10llu %10llu %9s  %s\n", "turns", static_cast<unsigned long long>(t.turns),
@@ -70,6 +70,7 @@ inline bool check_thread(const ThreadLedger &t, bool print) {
 // only for those that disagree.
 inline bool check_threads(const ThreadLedgers &ledgers, bool details) {
     std::size_t checked = 0, agreeing = 0;
+    std::uint64_t set_aside = 0, on_cpu = 0;
     std::printf("\nChecked against the kernel's own totals (ms):\n");
     for (const ThreadLedger &t : ledgers.threads()) {
         // The main thread is left out: the kernel's totals for it include the
@@ -79,8 +80,13 @@ inline bool check_threads(const ThreadLedgers &ledgers, bool details) {
         if (details || !ok) check_thread(t, true);
         checked++;
         agreeing += ok;
+        set_aside += static_cast<std::uint64_t>(std::llabs(t.kernel_short_on_cpu_ns));
+        on_cpu += t.on_cpu_ns;
     }
     std::printf("%zu of %zu threads agree within 1%%\n", agreeing, checked);
+    if (set_aside > 0)
+        std::printf("(of %.3f ms on CPU, %.3f ms are set aside because the kernel booked a change late, see bugs.md, B37)\n",
+                    ms(on_cpu), ms(set_aside));
     return agreeing == checked;
 }
 

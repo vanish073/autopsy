@@ -346,8 +346,11 @@ void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t
         never.wait_for(guard, std::chrono::nanoseconds(fault.amount_ns), [] { return false; });
     } else {
         shared.lock.lock();
-        const std::int64_t got_it = clock_now_ns(CLOCK_MONOTONIC);
-        t.fault_ns = got_it - t.fault_begin_ns;
+        const Reading locked = read_clocks(c.schedstat);
+        const std::int64_t got_it = locked.time_ns;
+        t.fault_ns = got_it - before.time_ns;
+        t.fault_cpu_ns = locked.cpu_ns - before.cpu_ns;
+        t.fault_queue_ns = locked.queue_ns - before.queue_ns;
         if (t.hit)
             sleep_for(fault.amount_ns);  // the classic mistake: something slow while holding a lock
         else

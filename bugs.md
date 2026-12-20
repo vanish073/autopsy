@@ -320,13 +320,14 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **What happens:** `poll`, `select` and `epoll_wait` watch a list of connections. Autopsy follows only calls on one socket, so these show as "in epoll_wait", without the other end or the packets sent again.
 - **Effect:** correct but less helpful for servers built around an event loop. The testbed uses one thread per connection and is not affected.
 
-## B37 — A few threads per run disagree with the kernel by 1 to 4 ms (open)
+## B37 — The check against the kernel failed, but the kernel's clock was old (fixed)
 
-- **Symptom:** in testbed runs on a busy machine, some of the 32 threads miss the 1% limit against the kernel's totals, so the run ends with DISAGREES. The number of turns is right every time; only the times differ, typically by 1 to 4 ms per thread, once by 16 ms.
-- **Is it new?** Shift 10's version does it too, in both directions. Six alternating runs each: 21 of 192 threads with the old version, 34 of 192 with the new one, 12 of those in a single run. That is too uneven to call the two equal.
-- **What speaks against the new probes:** under `storm`, with thousands of turns per thread, their cost would add up. Four runs each: the new version's median error per turn was -0.03 to +0.14 µs, the old one's -1.95 to +0.15 µs.
-- **Cause:** not known. First guess, wrong: that the kernel subtracts CPU time taken by Windows. This kernel is built without that (`CONFIG_PARAVIRT_TIME_ACCOUNTING` is off).
-- **To do:** before Shift 12, repeat on a quiet machine, with Docker and browsers closed.
+- **Symptom:** in testbed runs some of the 32 threads missed the 1% limit against the kernel's totals, so most runs ended with DISAGREES. The number of turns was right every time; only the times differed, typically by 1 to 4 ms per thread, once by 16 ms. Shift 10's version did it too.
+- **First guess, wrong:** that the kernel subtracts CPU time taken by Windows. This kernel is built without that.
+- **How it was found:** the error came in rare jumps. A separate copy of Autopsy noted the kernel's own clock at every switch. Each jump was the age of that clock: up to 2.6 ms old.
+- **Cause:** when a woken thread is to take over, the kernel reads its clock at the wakeup and reuses that reading at the switch. If the old thread goes on inside the kernel for a while, the rest of its turn is credited to the next thread. It is B19 at the other end of a turn. In five runs, 66 of 84 switches that were late by 100 us or more carried the time of the last wakeup on that CPU (by chance: 1). The other 18 have no proven cause.
+- **Fix:** Autopsy's times were right and stay. The probes now report how old the kernel's clock is, and the check allows for exactly that instead of B19's rough allowance. After a wakeup any amount counts, up to the whole wait; elsewhere only 5 us or more.
+- **Does the check still find mistakes?** A version that notes the end of each turn 1 us late fails it under `storm`, and so does one that adds 2.5% to CPU time. A version that notes the *start* 1 us late passes: after a wakeup the kernel does not record that moment, so there is nothing to compare with. The old check was blind to that too.
 
 ## B38 — The load generator gave up before the server was up (fixed)
 
@@ -352,3 +353,27 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Symptom:** after B39 the totals were still 5 or 6 too high in three runs.
 - **Cause:** closing a connection takes packets too, and they can get lost. These resends came 0.2 seconds or more after the thread had ended, when the server had already read the counter. Without them the totals were equal: 99, 102 and 99.
 - **Fix:** the server ends its connections, waits until the other side has confirmed, and then reads the counter. Since then the totals are equal in 10 of 10 runs, 1,037 resends together.
+
+## B42 — The kernel's waiting time can be too short for a thread that is moved (open)
+
+- **Symptom:** with the fix for B37, 1 of 257 testbed threads still disagreed: the kernel's waiting time was 3 ms lower than Autopsy's.
+- **What is known:** this thread was moved to another CPU three times while it waited. The kernel then stops counting on one CPU and starts again on the other, each with its own clock, so a gap is possible. Not proven.
+- **Effect:** such a run still says DISAGREES for one thread.
+
+## B43 — The slow test disk could not be removed (fix not tried yet)
+
+- **Symptom:** at the end of the full accuracy test the slow disk was unmounted but its device stayed: "Device or resource busy".
+- **Cause:** `wsl-pro-service`, a service of Ubuntu on WSL, started while the disk was mounted and got its own copy of the list of mounted disks. `/proc/<pid>/mountinfo` shows it was the only one. The kernel keeps the device as long as that copy exists.
+- **Fix:** `slow_disk.sh down` waits up to 3 minutes for such a service to end, and the accuracy test reports a failed cleanup instead of hiding it behind a good result.
+
+## B44 — One stalled run stopped the whole accuracy test (fixed)
+
+- **Symptom:** the first full test ended in its 48th run of 50, without a table.
+- **Cause:** the machine was overloaded (load 22 on 12 CPUs), and the kernel reported an internal step that had been stuck for 10 seconds. Autopsy started the server so late that the load generator had given up; the server then waited for clients until the time limit.
+- **Fix:** such a run is ended at once and repeated, and the table says how many there were.
+
+## B45 — Waits for the memory map hit requests without a page fault (accepted)
+
+- **Symptom:** the page-fault test has the lowest accuracy, 98.5% in its worst run. Of 160 ms of differences in all five runs, 146 ms are in six requests that had no fault injected.
+- **Cause:** these waited outside a system call without the disk flag: B34, the memory map that all threads share. The requests with the fault throw pages out of memory, which changes that map, so it is most likely a side effect of the fault on its neighbours. It was not checked for these six.
+- **Decision:** it stays counted as an error. The waiting is real, but the server has no stopwatch for it.

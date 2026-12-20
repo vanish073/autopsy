@@ -408,9 +408,15 @@ functions: stable symbols for the uprobes.
 The server writes one truth record per request, timed with CLOCK_MONOTONIC,
 the same clock the kernel events use.
 
-    accuracy(fault) = time Autopsy assigned to the correct cause
-                      ─────────────────────────────────────────
-                      time the testbed says it injected
+    accuracy(fault) = 1 −  sum over requests of |Autopsy's time − true time|
+                          ─────────────────────────────────────────────────
+                                       sum of the true times
+
+"Autopsy's time" is what it gives to the correct cause. A plain ratio of the two
+sums would let too much in one request hide too little in another. A request that
+Autopsy does not report counts as a complete miss, and time given to this cause in
+a request without the fault counts against it. One command measures it for every
+fault: `sudo tools/accuracy.sh`.
 
 Before the tool is trusted on the testbed, M1 checks it against the kernel's
 own accounting (`schedstat`, `perf sched`) on a program simple enough to
