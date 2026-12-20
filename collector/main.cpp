@@ -221,6 +221,7 @@ bool record(char **command, const std::string &markers_in, std::uint32_t ring_by
     skel->rodata->pidns_dev = ns.st_dev;
     skel->rodata->pidns_ino = ns.st_ino;
     if (ring_bytes > 0) bpf_map__set_max_entries(skel->maps.events, ring_bytes);
+    skel->rodata->wake_at_bytes = bpf_map__max_entries(skel->maps.events) / 4;
 
     if (const int err = autopsy_bpf__load(skel.get()); err) {
         const char *hint = err == -EPERM    ? " (are you root?)"
@@ -258,7 +259,11 @@ bool record(char **command, const std::string &markers_in, std::uint32_t ring_by
         return false;
     }
     while (!child.finished()) {
-        if (const int n = ring_buffer__poll(ring.get(), 100); n < 0 && n != -EINTR) {
+        // Sleeps for 20 ms, or until the probes call because the buffer fills
+        // up, and then takes everything there is.
+        int n = ring_buffer__poll(ring.get(), 20);
+        if (n >= 0) n = ring_buffer__consume(ring.get());
+        if (n < 0 && n != -EINTR) {
             std::fprintf(stderr, "ring buffer: %s\n", std::strerror(-n));
             return false;
         }

@@ -17,15 +17,17 @@
 #include <vector>
 
 #include "analysis.hpp"
+#include "recording.hpp"
 #include "spsc_queue.hpp"
 
 namespace autopsy {
 
-template <std::size_t Capacity = 65536>
+// 32 MB: about a second of the fastest event stream seen so far.
+template <std::size_t Capacity = 262144>
 class Pipeline {
 public:
     // `save_to`: also keep every event there, in arrival order. May be null.
-    Pipeline(std::size_t keep_first, std::uint64_t slow_ns, std::vector<autopsy_event> *save_to)
+    Pipeline(std::size_t keep_first, std::uint64_t slow_ns, EventList *save_to)
         : keep_first_(keep_first), slow_ns_(slow_ns), save_to_(save_to) {}
     ~Pipeline() { stop(); }
     Pipeline(const Pipeline &) = delete;
@@ -70,7 +72,7 @@ private:
 
     std::size_t keep_first_;
     std::uint64_t slow_ns_;
-    std::vector<autopsy_event> *save_to_;
+    EventList *save_to_;
     SpscQueue<autopsy_event, Capacity> queue_;
     std::atomic<bool> done_{false};
     std::uint32_t tgid_ = 0;

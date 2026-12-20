@@ -49,6 +49,8 @@ made everybody wait (B26). Autopsy now follows the lock from hand to hand.
 - In a disturbed timeout run, one request that the server saw as 10.6 ms of CPU
   time was listed as 9.8 ms of waiting. Its total was right. This fits a pause
   by Windows (B22), not proven.
+- Added in Shift 10: on a busy machine the share of stretches can fall below 95%
+  (92.7% was seen). By time it stays at 99.9% (B32).
 - "Held by" relies on how glibc builds its mutex (DESIGN 5.5).
 
 ## Run it again

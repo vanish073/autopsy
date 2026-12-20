@@ -72,7 +72,9 @@ struct autopsy_event {
 	// EV_NEW, EV_WAKEUP, EV_MOVE: the CPU `task` now queues for, and the thread
 	// that had it at that moment (tid 0 = it was idle). Also in EV_RESUME.
 	__u16 queue_cpu;
-	__u8 pad[4];
+	// EV_SWITCH: 1 = `task` goes to sleep and the kernel says it waits for a disk.
+	__u8 waits_for_disk;
+	__u8 pad[3];
 	struct autopsy_task running;
 
 	union {

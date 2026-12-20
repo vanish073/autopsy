@@ -51,6 +51,7 @@ struct ThreadLedger {
 
     std::optional<OpenRequest> request;  // the one it is working on now
     autopsy_call sleeps_in{};            // BLOCKED: the call it went to sleep in
+    bool waits_for_disk = false;         // BLOCKED: the kernel's flag at that moment
 
     // RUNNABLE: the CPU it queues for, and the causes of this wait so far.
     std::uint32_t queue_cpu = 0;
@@ -295,6 +296,7 @@ private:
         const bool dead = (e.prev_state & AUTOPSY_STATE_DEAD) != 0;
         if (t->state == ThreadState::Running && !dead && !e.runnable) {
             t->sleeps_in = e.call;
+            t->waits_for_disk = e.waits_for_disk;
             if (waits_for_mutex(e.call)) locks_[e.call.arg0].waiters++;
         }
         const ThreadState next = dead         ? ThreadState::Gone
@@ -347,7 +349,10 @@ private:
         b.call = t.sleeps_in.number;
         b.begin_ns = t.since_ns;
         b.end_ns = wakeup.time_ns;
-        if (b.call == SYS_nanosleep || b.call == SYS_clock_nanosleep) {
+        if (t.waits_for_disk || saves_to_disk(b.call)) {
+            b.kind = BlockedOn::Kind::Disk;
+            b.device = t.waits_for_disk;
+        } else if (b.call == SYS_nanosleep || b.call == SYS_clock_nanosleep) {
             b.kind = BlockedOn::Kind::Timer;
         } else if (waits_for_mutex(t.sleeps_in)) {
             b.kind = BlockedOn::Kind::Lock;

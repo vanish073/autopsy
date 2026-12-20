@@ -251,6 +251,18 @@ void blame() {
     CHECK(one_wait({SYS_recvfrom, 0, 0, 0, 0}, {AUTOPSY_NO_CALL, 0, 0, 0, 0}).blocks.at(0).kind == Kind::Call);
     CHECK(one_wait({AUTOPSY_NO_CALL, 0, 0, 0, 0}, {AUTOPSY_NO_CALL, 0, 0, 0, 0}).blocks.at(0).kind == Kind::NoCall);
 
+    // The disk: by the call even without the kernel's flag, and by the flag in any call.
+    const auto disk_wait = [](autopsy_call in, bool flag) {
+        autopsy_event asleep = sleeps_in(10, 900, in);
+        asleep.waits_for_disk = flag;
+        return run({exec(0, 900), starts(5, 900, 1), asleep, wakes_with(60, 900, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}),
+                    gets_cpu(61, 900), ends(65, 900, 1), dies(70, 900)}).slow_requests().at(0).blocks.at(0);
+    };
+    CHECK(disk_wait({SYS_fsync, 0, 0, 0, 0}, false).kind == Kind::Disk && !disk_wait({SYS_fsync, 0, 0, 0, 0}, false).device);
+    CHECK(disk_wait({SYS_fsync, 0, 0, 0, 0}, true).device && disk_wait({SYS_pread64, 0, 0, 0, 0}, true).kind == Kind::Disk);
+    CHECK(disk_wait({AUTOPSY_NO_CALL, 0, 0, 0, 0}, true).kind == Kind::Disk);
+    CHECK(disk_wait({SYS_read, 0, 0, 0, 0}, false).kind == Kind::Call);
+
     // A queue. 901 holds the lock from the start until 100. 900 (from 10) and
     // 902 (from 20) wait. 900 gets it at 100 and lets go at 103, waking 902.
     // 902 waited 80 for 901 and only 3 for 900, although 900 woke it.

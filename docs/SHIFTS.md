@@ -173,7 +173,7 @@ Rules that keep mistakes out:
 - **Learn:** how to benchmark on a noisy machine: alternate on/off runs, pin
   cores, report median and spread.
 - **Build:** overhead script at three load levels; then tune one knob at a
-  time: record size, ring-buffer wakeup batching, request-scoped filtering,
+  time: record size, ring-buffer wakeup batching (done in Shift 10, tune it here), request-scoped filtering,
   sharded buffers.
 - **Prove:** throughput and p99 change with Autopsy attached, at three loads,
   plus the highest event rate with zero drops.

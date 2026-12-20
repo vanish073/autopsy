@@ -213,7 +213,9 @@ When `prev` blocks, the probe inspects it once:
   or −1 if it is not in a system call (for example a page fault). The first
   two argument registers are captured too; for `futex` they are the lock
   address and the operation.
-- `prev->in_iowait` says the kernel considers this a disk wait.
+- `prev->in_iowait` says the kernel considers this a disk wait. It is only the
+  second piece of evidence: in Shift 10 it was off for 79 to 90% of the time
+  blocked in `fsync` on two disks.
 
 This puts zero cost on the system-call fast path: nothing is attached to
 syscall entry at all. Checked in Shift 8: sleeps, locks, signals and timeouts
@@ -237,6 +239,10 @@ the two apart (bugs.md, B15).
 
 One BPF ring buffer, fixed-size records, each stamped with
 `bpf_ktime_get_ns()` (CLOCK_MONOTONIC, comparable across CPUs).
+
+The probes do not wake the collector for each event; that can push the watched
+thread off its CPU, which is a new event, and so on (bugs.md, B25). The collector
+empties the buffer every 20 ms, and is called only if it is a quarter full.
 
 If `bpf_ringbuf_reserve` fails, the event is gone. The probe increments a
 global drop counter. The kernel can also skip a probe that would interrupt
@@ -306,7 +312,7 @@ thread was doing before Autopsy attached.
 | runnable, waiting for CPU | RUNNABLE, outside throttle windows | — | thread that held the core |
 | paused by cgroup CPU quota | RUNNABLE ∩ throttle window of T's cgroup on T's CPU | throttle kprobes; cross-check `cpu.stat` | the quota |
 | blocked on lock | BLOCKED in `futex` (a wait operation) | syscall number + op | the waker, only if the waker was itself inside `futex` |
-| blocked on disk | BLOCKED in `fsync`/`fdatasync`, or `in_iowait` set | syscall number, flag | — |
+| blocked on disk | BLOCKED in `fsync` and its relatives, or `in_iowait` set | syscall number, flag | "the disk" if the flag is set, else "the file system" (its journal) |
 | blocked on network | BLOCKED in `recv*`/`send*`/`poll`/`epoll_wait` | syscall number | retransmit count for the socket |
 | page fault | BLOCKED, not in a syscall | `orig_ax == −1` | — |
 | blocked, other | every other BLOCKED interval | syscall name printed | — |

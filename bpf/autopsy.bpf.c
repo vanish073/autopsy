@@ -16,6 +16,7 @@
 const volatile __u32 wanted_tgid;  // the target's process id, as seen in WSL
 const volatile __u64 pidns_dev;    // which PID namespace that id belongs to
 const volatile __u64 pidns_ino;
+const volatile __u64 wake_at_bytes = 1024 * 1024;  // see send()
 
 // ---- state -----------------------------------------------------------------
 __u32 target_tgid;  // the same process, as a global id. 0 until it starts.
@@ -170,6 +171,18 @@ static __always_inline struct autopsy_event *new_event(__u32 type, __u64 now)
 	return e;
 }
 
+// Hand the record over, normally without waking the collector: it looks by itself
+// many times a second. Waking it for each event would be worse than slow. If it
+// wakes on the CPU of the thread we watch, it pushes that thread off; that is a
+// new event, which wakes it again, and so on (bugs.md, B25). Only when the buffer
+// fills up faster than expected is it called at once.
+static __always_inline void send(struct autopsy_event *e)
+{
+	__u64 waiting = bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA);
+
+	bpf_ringbuf_submit(e, waiting >= wake_at_bytes ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
+}
+
 // ---- probes ----------------------------------------------------------------
 
 static __always_inline void note_groups(struct task_struct *task)
@@ -215,7 +228,7 @@ int BPF_PROG(on_exec, struct task_struct *task, pid_t old_pid, struct linux_binp
 		return 0;
 	describe(&e->task, task);
 	e->inner_tid = ns.pid;
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 
@@ -236,7 +249,7 @@ int BPF_PROG(on_wakeup_new, struct task_struct *task)
 	describe(&e->task, task);
 	describe(&e->other, bpf_get_current_task_btf());
 	e->inner_tid = inner_tid(task);
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 
@@ -278,8 +291,9 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 		e->kernel_turns = prev->sched_info.pcount;
 	} else if (!e->runnable) {
 		describe_call(&e->call, prev);
+		e->waits_for_disk = BPF_CORE_READ_BITFIELD(prev, in_iowait);
 	}
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 
@@ -330,7 +344,7 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 			e->other = waker->task;
 			e->call = waker->call;
 		}
-		bpf_ringbuf_submit(e, 0);
+		send(e);
 	}
 	bpf_map_delete_elem(&wakers, &tid);
 	return 0;
@@ -355,7 +369,7 @@ int BPF_PROG(on_move, struct task_struct *task, int new_cpu)
 		return 0;
 	describe(&e->task, task);
 	describe_queue(e, task, new_cpu);
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 
@@ -385,7 +399,7 @@ static __always_inline void quota_event(__u32 type, struct cfs_rq *queue)
 	e->group = group;
 	if (type == EV_RESUME)
 		describe_running(e, queue);
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 }
 
 // After the function: it may find some quota left after all and not pause.
@@ -418,7 +432,7 @@ int BPF_PROG(on_exit, struct task_struct *task)
 	if (!e)
 		return 0;
 	describe(&e->task, task);
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 
@@ -441,7 +455,7 @@ static __always_inline int request_event(__u32 type, __u64 id)
 	describe(&e->task, task);
 	e->request_id = id;
 	e->lost_so_far = dropped;
-	bpf_ringbuf_submit(e, 0);
+	send(e);
 	return 0;
 }
 

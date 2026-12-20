@@ -35,6 +35,10 @@ inline std::string call_name(int number) {
     case SYS_recvmsg: return "recvmsg";
     case SYS_fsync: return "fsync";
     case SYS_fdatasync: return "fdatasync";
+    case SYS_sync: return "sync";
+    case SYS_syncfs: return "syncfs";
+    case SYS_msync: return "msync";
+    case SYS_sync_file_range: return "sync_file_range";
     case SYS_open: return "open";
     case SYS_openat: return "openat";
     case SYS_close: return "close";
@@ -55,6 +59,15 @@ inline std::string call_name(int number) {
     case SYS_exit_group: return "exit_group";
     default: return "system call " + std::to_string(number);
     }
+}
+
+// Calls that do nothing but wait until data has reached the disk. Time blocked in
+// one of them is disk time even when the kernel's own "waits for a disk" flag is
+// off: part of it is spent waiting for the file system's journal, which is
+// written by another thread.
+inline bool saves_to_disk(int number) {
+    return number == SYS_fsync || number == SYS_fdatasync || number == SYS_sync || number == SYS_syncfs ||
+           number == SYS_msync || number == SYS_sync_file_range;
 }
 
 inline unsigned futex_command(const autopsy_call &c) {

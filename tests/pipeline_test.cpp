@@ -97,7 +97,7 @@ std::vector<autopsy_event> busy_thread(int rounds) {
 
 void whole_pipeline() {
     constexpr std::uint64_t kRounds = 200'000;
-    std::vector<autopsy_event> saved;
+    autopsy::EventList saved;
     const std::vector<autopsy_event> events = busy_thread(kRounds);
     const auto p = std::make_unique<autopsy::Pipeline<1 << 20>>(3, 0, &saved);
     p->start();

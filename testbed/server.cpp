@@ -6,6 +6,8 @@
 //
 //   --work-us     CPU time every request burns (default 200)
 //   --inject      a fault to add on purpose, see faults/inject.hpp
+//   --dir         where the disk faults keep their files (default /var/tmp); it
+//                 must be on the disk to be tested
 //   --truth       write one line per request: what really happened
 //   --holds       write one line each time a thread held the shared lock
 //   --until-idle  exit once every client has disconnected
@@ -15,6 +17,7 @@
 // for: a 50 ms sleep takes a little longer than 50 ms (bugs.md, B11).
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -63,6 +66,7 @@ struct Truth {
     // The wait caused by the fault, as this thread saw it. For `lock` every
     // request has one: the time lock() took.
     std::int64_t fault_begin_ns, fault_ns;
+    std::int64_t fault_cpu_ns;      // CPU time spent inside it
 };
 
 struct Hold {
@@ -73,8 +77,59 @@ struct Options {
     std::uint16_t port = testbed::kDefaultPort;
     std::int64_t work_ns = 200'000;
     std::optional<testbed::Fault> fault;
-    std::string truth_path, holds_path;
+    std::string truth_path, holds_path, dir = "/var/tmp";
     bool until_idle = false;
+};
+
+// A file of one connection's own. It is deleted at once and lives on, without a
+// name, until the server closes it.
+class DiskFile {
+public:
+    static constexpr std::size_t kBlock = 4096, kRead = 65536, kSize = 64 * kRead;
+
+    DiskFile(const std::string &dir, bool for_reading) {
+        std::string path = dir + "/autopsy-XXXXXX";
+        fd_ = mkostemp(path.data(), O_CLOEXEC);
+        if (fd_ < 0) fail("cannot create a file in --dir");
+        unlink(path.c_str());
+        if (posix_memalign(&buffer_, kBlock, kRead) != 0) fail("memory");
+        std::memset(buffer_, 'a', kRead);
+        if (!for_reading) return;
+        for (std::size_t at = 0; at < kSize; at += kRead)
+            if (pwrite(fd_, buffer_, kRead, static_cast<off_t>(at)) != static_cast<ssize_t>(kRead)) fail("write");
+        if (fsync(fd_) != 0) fail("fsync");
+        // O_DIRECT goes to the disk itself, never to a copy in memory.
+        if (fcntl(fd_, F_SETFL, O_DIRECT) != 0) fail("O_DIRECT");
+    }
+    ~DiskFile() {
+        close(fd_);
+        std::free(buffer_);
+    }
+    DiskFile(const DiskFile &) = delete;
+    DiskFile &operator=(const DiskFile &) = delete;
+
+    void write_block() {
+        if (pwrite(fd_, buffer_, kBlock, static_cast<off_t>(next_ % kSize)) != static_cast<ssize_t>(kBlock))
+            fail("write");
+        next_ += kBlock;
+    }
+    void save() {
+        if (fsync(fd_) != 0) fail("fsync");
+    }
+    void read_from_disk() {
+        if (pread(fd_, buffer_, kRead, static_cast<off_t>(next_ % kSize)) != static_cast<ssize_t>(kRead))
+            fail("read");
+        next_ += 7 * kRead;
+    }
+
+private:
+    [[noreturn]] static void fail(const char *what) {
+        std::perror(what);
+        std::exit(1);
+    }
+    int fd_ = -1;
+    void *buffer_ = nullptr;
+    std::size_t next_ = 0;
 };
 
 struct Connection {
@@ -82,6 +137,7 @@ struct Connection {
     pid_t tid = 0;
     std::vector<Truth> truth;  // written only by its own thread, like `holds`
     std::vector<Hold> holds;
+    std::unique_ptr<DiskFile> file;  // for the disk faults
     std::thread thread;
 };
 
@@ -176,12 +232,18 @@ void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t
     constexpr std::int64_t kNormalHoldNs = 20'000;
     t.hit = fault.hits(t.id);
     if (!t.hit && fault.kind != "lock") return;
+    const std::int64_t cpu_begin = clock_now_ns(CLOCK_THREAD_CPUTIME_ID);
 
     t.fault_begin_ns = clock_now_ns(CLOCK_MONOTONIC);
     if (fault.kind == "sleep") {
         sleep_for(fault.amount_ns);
     } else if (fault.kind == "signal") {
         shared.signaller->wait_for_signal();
+    } else if (fault.kind == "fsync") {
+        c.file->write_block();  // usually just into memory, but it can have to wait for the disk too
+        c.file->save();
+    } else if (fault.kind == "read") {
+        c.file->read_from_disk();
     } else if (fault.kind == "timeout") {
         std::mutex mutex;
         std::condition_variable never;
@@ -200,14 +262,17 @@ void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t
         return;
     }
     t.fault_ns = clock_now_ns(CLOCK_MONOTONIC) - t.fault_begin_ns;
+    t.fault_cpu_ns = clock_now_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_begin;
 }
 
 void serve(Connection &c, const Options &options, Shared &shared, std::atomic<int> &open_connections, int wake_fd) {
     c.tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (options.fault && (options.fault->kind == "fsync" || options.fault->kind == "read"))
+        c.file = std::make_unique<DiskFile>(options.dir, options.fault->kind == "read");
     testbed::Message m{};
     while (testbed::receive_message(c.fd, m)) {
         request_start(m.id);
-        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, false, 0, 0};
+        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, false, 0, 0, 0};
         const std::int64_t cpu_begin = clock_now_ns(CLOCK_THREAD_CPUTIME_ID);
 
         burn_cpu(options.work_ns);
@@ -229,13 +294,13 @@ void serve(Connection &c, const Options &options, Shared &shared, std::atomic<in
 bool write_truth(const std::string &path, const std::vector<std::unique_ptr<Connection>> &connections) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return false;
-    std::fputs("id,tid,start_ns,end_ns,cpu_ns,hit,fault_begin_ns,fault_ns\n", f);
+    std::fputs("id,tid,start_ns,end_ns,cpu_ns,hit,fault_begin_ns,fault_ns,fault_cpu_ns\n", f);
     for (const auto &c : connections)
         for (const Truth &t : c->truth)
-            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%d,%lld,%lld\n", static_cast<unsigned long long>(t.id), c->tid,
+            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%d,%lld,%lld,%lld\n", static_cast<unsigned long long>(t.id), c->tid,
                          static_cast<long long>(t.start_ns), static_cast<long long>(t.end_ns),
                          static_cast<long long>(t.cpu_ns), t.hit ? 1 : 0, static_cast<long long>(t.fault_begin_ns),
-                         static_cast<long long>(t.fault_ns));
+                         static_cast<long long>(t.fault_ns), static_cast<long long>(t.fault_cpu_ns));
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok;
 }
@@ -303,11 +368,11 @@ bool parse_options(int argc, char **argv, Options &o) {
             o.truth_path = value;
         } else if (name == "--holds") {
             o.holds_path = value;
+        } else if (name == "--dir") {
+            o.dir = value;
         } else if (name == "--inject") {
             o.fault = testbed::parse_fault(value);
-            if (!o.fault || (o.fault->kind != "sleep" && o.fault->kind != "lock" && o.fault->kind != "signal" &&
-                             o.fault->kind != "timeout"))
-                return false;
+            if (!o.fault) return false;
         } else {
             return false;
         }
@@ -326,8 +391,8 @@ int main(int argc, char **argv) {
     Options options;
     if (!parse_options(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [--port N] [--work-us N] [--inject sleep|lock|signal|timeout=50ms@1%%]\n"
-                     "       [--truth FILE] [--holds FILE] [--until-idle]\n",
+                     "usage: %s [--port N] [--work-us N] [--inject sleep|lock|signal|timeout=50ms@1%%] [--inject fsync|read@10%%]\n"
+                     "       [--truth FILE] [--holds FILE] [--dir DIR] [--until-idle]\n",
                      argv[0]);
         return 2;
     }

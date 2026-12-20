@@ -134,6 +134,11 @@ inline std::vector<Cause> causes_of_waiting(const RequestLedger &r) {
     return causes.sorted();
 }
 
+inline std::string disk_cause(const BlockedOn &b) {
+    const std::string in = b.call == AUTOPSY_NO_CALL ? "to load a page of memory" : "in " + call_name(b.call);
+    return b.device ? "waiting for the disk, " + in : "waiting for the file system, " + in;
+}
+
 inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
     Causes causes;
     const auto add = [&causes](const std::string &text, std::uint64_t ns) { causes.add(text, ns); };
@@ -151,6 +156,7 @@ inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
                 b.length_ns());
             break;
         case BlockedOn::Kind::Timer: add("sleeping because it asked to (" + call_name(b.call) + ")", b.length_ns()); break;
+        case BlockedOn::Kind::Disk: add(disk_cause(b), b.length_ns()); break;
         case BlockedOn::Kind::Call: add("in the system call " + call_name(b.call), b.length_ns()); break;
         case BlockedOn::Kind::NoCall: add("not in a system call", b.length_ns()); break;
         }
@@ -225,9 +231,9 @@ inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
 inline std::string write_requests(const std::string &path, const ThreadLedgers &ledgers) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return "cannot create " + path;
-    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns,quota_ns,behind_ns,free_ns\n", f);
+    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns,quota_ns,behind_ns,free_ns,disk_ns\n", f);
     for (const RequestLedger &r : ledgers.slow_requests())
-        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", static_cast<unsigned long long>(r.id),
+        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", static_cast<unsigned long long>(r.id),
                      r.inner_tid, static_cast<unsigned long long>(r.begin_ns),
                      static_cast<unsigned long long>(r.end_ns),
                      static_cast<unsigned long long>(r.spent_ns(Spent::OnCpu)),
@@ -241,13 +247,14 @@ inline std::string write_requests(const std::string &path, const ThreadLedgers &
                      static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::NoCall)),
                      static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Quota)),
                      static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Behind)),
-                     static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Free)));
+                     static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Free)),
+                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Disk)));
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok ? "" : "cannot write " + path;
 }
 
-// Who is blamed for what: one line per holder of a lock, per signal, and per
-// stretch of waiting for a CPU.
+// Who is blamed for what: one line per holder of a lock, per signal, per
+// stretch of waiting for a CPU and per wait for the disk.
 // For tools/check_blame.py. Returns an empty string, or what went wrong.
 inline std::string write_blame(const std::string &path, const ThreadLedgers &ledgers) {
     std::FILE *f = std::fopen(path.c_str(), "w");
@@ -270,6 +277,7 @@ inline std::string write_blame(const std::string &path, const ThreadLedgers &led
         for (const BlockedOn &b : r.blocks) {
             for (const Held &h : b.held) row(r.id, "held", h.begin_ns, h.end_ns, h.holder);
             if (b.kind == BlockedOn::Kind::Signal) row(r.id, "signal", b.begin_ns, b.end_ns, b.woken_by);
+            if (b.kind == BlockedOn::Kind::Disk) row(r.id, b.device ? "device" : "filesystem", b.begin_ns, b.end_ns, {});
         }
     }
     const bool ok = !std::ferror(f);

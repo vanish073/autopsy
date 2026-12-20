@@ -23,7 +23,8 @@ for name in request_start request_end; do
 done
 
 # Malformed faults must be refused, not ignored.
-for bad in sleep=50ms sleep=50ms@0% sleep=50ms@101% sleep=50ms@1%x sleep=nanms@1% sleep=-5ms@1% bogus=5ms@1% ''; do
+for bad in sleep=50ms sleep=50ms@0% sleep=50ms@101% sleep=50ms@1%x sleep=nanms@1% sleep=-5ms@1% bogus=5ms@1% bogus@1% \
+    fsync=5ms@1% fsync@0% fsync@5%x sleep@1% ''; do
     status=0
     "$bin/server" --inject "$bad" >/dev/null 2>&1 || status=$?
     [ "$status" -eq 2 ] || { echo "FAILED: --inject '$bad' gave exit $status"; exit 1; }

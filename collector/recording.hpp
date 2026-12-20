@@ -5,13 +5,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <type_traits>
-#include <vector>
 
 #include "events.h"
 
 namespace autopsy {
+
+// Not a vector: that copies itself whenever it outgrows its space, which took up
+// to 355 ms and made the queue before it overflow (bugs.md, B31).
+using EventList = std::deque<autopsy_event>;
 
 struct Recording {
     std::uint32_t target_tgid = 0;
@@ -19,7 +23,7 @@ struct Recording {
     std::uint64_t lost_in_queue = 0;   // the collector's own queue was full
     std::uint64_t probes_skipped = 0;  // the kernel refused to run a probe inside itself
     double skew_ppm = 0;               // clock skew over the run
-    std::vector<autopsy_event> events;  // in arrival order
+    EventList events;                  // in arrival order
 
     bool lost_anything() const { return lost_in_kernel || lost_in_queue || probes_skipped; }
 };
@@ -37,7 +41,7 @@ struct RecordingHeader {
 static_assert(sizeof(RecordingHeader) == 64 && std::is_trivially_copyable_v<RecordingHeader>);
 
 inline constexpr char kRecordingMagic[8] = {'A', 'U', 'T', 'O', 'P', 'S', 'Y', '\n'};
-inline constexpr std::uint32_t kRecordingVersion = 5;
+inline constexpr std::uint32_t kRecordingVersion = 6;
 
 // Both return an empty string on success, or what went wrong.
 inline std::string save_recording(const std::string &path, const Recording &r) {
@@ -54,8 +58,8 @@ inline std::string save_recording(const std::string &path, const Recording &r) {
 
     std::FILE *f = std::fopen(path.c_str(), "wb");
     if (!f) return "cannot create " + path;
-    bool ok = std::fwrite(&h, sizeof h, 1, f) == 1 &&
-              std::fwrite(r.events.data(), sizeof(autopsy_event), r.events.size(), f) == r.events.size();
+    bool ok = std::fwrite(&h, sizeof h, 1, f) == 1;
+    for (const autopsy_event &e : r.events) ok = ok && std::fwrite(&e, sizeof e, 1, f) == 1;
     ok = std::fclose(f) == 0 && ok;  // a full disk may only show up here
     return ok ? "" : "cannot write " + path;
 }

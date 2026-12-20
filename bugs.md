@@ -34,12 +34,15 @@ found out, is part of the record.
 | B22 | Windows pauses the virtual CPUs, and Linux cannot see it | env | open | 2026-12-19, Shift 7 |
 | B23 | One run delivered events 60 ms out of order, more than the sorting window | env | mitigated | 2026-12-19, Shift 8 |
 | B24 | The check against the kernel was too strict for threads that hardly waited | ours | fixed | 2026-12-19, Shift 8 |
-| B25 | Autopsy can keep pushing the program it watches off the CPU | ours | open | 2026-12-19, Shift 8 |
+| B25 | Autopsy can keep pushing the program it watches off the CPU | ours | fixed | 2026-12-19, Shift 8 |
 | B26 | Blaming the thread that did the waking is wrong in a queue | ours | fixed | 2026-12-19, Shift 8 |
 | B27 | The first version of the blame check asked the wrong question | ours | fixed | 2026-12-19, Shift 8 |
 | B28 | Recording every stranger's turn flooded the collector during a quota pause | ours | fixed | 2026-12-19, Shift 9 |
 | B29 | New bookkeeping ran before the probe read the clock (B20 again) | ours | fixed | 2026-12-19, Shift 9 |
 | B30 | The server's own stopwatch can miss a pause at the edge of a request | ours | accepted | 2026-12-19, Shift 9 |
+| B31 | A growing list froze the collector for up to 355 ms, and events were lost | ours | fixed | 2026-12-20, Shift 10 |
+| B32 | Lock blame, counted per stretch, falls below 95% on a busy machine | ours | accepted | 2026-12-20, Shift 10 |
+| B33 | The fsync fault's stopwatch left out a wait for the disk | ours | fixed | 2026-12-20, Shift 10 |
 
 ---
 
@@ -242,7 +245,8 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Cause:** every event wakes Autopsy. If it wakes on the CPU of the watched thread, it pushes that thread off; that is a new event, which wakes Autopsy again, and so on.
 - **Size:** in 7 of 12 server runs it never happened; in the other five, 5 to 305 times. A `pattern contend` run with 17,075 events instead of about 1,370 was probably this too, but it was not recorded.
 - **Effect:** the reported waiting is real, but Autopsy caused it.
-- **To do:** Shift 13, which already plans to wake Autopsy once per batch of events instead of once per event.
+- **It got worse:** in a Shift 10 run it happened 32,000 times in one second. That made so many events that 74,367 were lost and the run was INCOMPLETE.
+- **Fixed in Shift 10:** the probes no longer wake Autopsy. It looks by itself every 20 ms and takes everything at once; only when the buffer is a quarter full is it called. In alternating runs on the server it pushed our threads off 1,016, 146 and 0 times before, and 2, 0 and 0 times after.
 
 ## B26 — Blaming the thread that did the waking is wrong in a queue
 
@@ -278,3 +282,23 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Symptom:** one request waited 300 ms according to Autopsy and 200 ms according to the server.
 - **Cause:** the quota ran out 24 µs after the request began, before the server had read its own clock. Its stopwatch missed the whole first pause of 100 ms.
 - **Decision:** Autopsy is right here, and the server cannot do better without changing what it measures. Two requests of about 2,400 in the four quota runs checked for this were affected; with the gap allowed for, none is more than 10% off.
+
+## B31 — A growing list froze the collector for up to 355 ms, and events were lost
+
+- **Symptom:** while saving a recording under `storm`, 1 of 3 runs and later 1 of 6 lost events in the collector's own queue, up to 53,749.
+- **Cause:** the recording was kept in a `std::vector`. When it outgrows its space it copies itself to a bigger one, here up to 64 MB, and nothing else happens meanwhile. Measured alone: 40 to 355 ms for a single event. The queue in front of it held about 270 ms of events at that rate.
+- **Fix:** the recording is a `std::deque`, which never copies (longest pause 1.5 ms), and the queue is four times as long (32 MB). After that, 10 of 10 runs under `storm` lost nothing, with up to 606,000 events in 2 seconds.
+
+## B32 — Lock blame, counted per stretch, falls below 95% on a busy machine
+
+- **Symptom:** one run named the logged holder in only 93.4% of the stretches; the goal is 95%.
+- **Is it new?** No. In alternating runs the version before this shift's changes scored 92.7 to 98.4%, the one after them 95.0 to 98.2%. Shift 8's "at least 95% in every run" was partly luck.
+- **Cause:** the wrong ones are short stretches, typically 3 to 230 µs, in which the lock changed hands faster than the wakeups show (see B26). A busy machine delays wakeups, which leaves more room for that.
+- **Why it is accepted:** weighted by time, the blame was right for 99.87 to 99.93% in all of these runs, and time is what the ledger reports.
+- **To do:** Shift 12 should judge blame by time, and say so.
+
+## B33 — The fsync fault's stopwatch left out a wait for the disk
+
+- **Symptom:** Autopsy reported 118 ms of disk time for a request, the server 90 ms.
+- **Cause:** the server started its stopwatch after the small write that comes before `fsync`, on the assumption that a write only goes to memory. Sometimes the write has to wait for the disk too.
+- **Fix:** the stopwatch covers both. Autopsy had been right.

@@ -29,6 +29,7 @@ struct BlockedOn {
         Lock,    // a mutex
         Signal,  // another thread had to tell it to go on (condition variable, semaphore, join, ...)
         Timer,   // it asked to sleep for a while
+        Disk,    // the kernel's flag says so, or it is in a call like fsync
         Call,    // inside some other system call
         NoCall,  // not in a system call at all
     };
@@ -37,6 +38,7 @@ struct BlockedOn {
     std::uint64_t address = 0;  // Lock, Signal: what it waited on
     std::uint64_t begin_ns = 0, end_ns = 0;
     std::vector<Held> held;  // Lock: who held it, in order, without gaps
+    bool device = false;     // Disk: the flag was set, so it waited for the device itself
     Other woken_by;          // Signal: who woke it; no name if it was not a thread on purpose
 
     std::uint64_t length_ns() const { return end_ns - begin_ns; }
