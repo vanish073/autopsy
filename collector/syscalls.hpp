@@ -2,6 +2,7 @@
 // few facts about `futex` that Autopsy relies on.
 #pragma once
 
+#include <arpa/inet.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
@@ -50,6 +51,7 @@ inline std::string call_name(int number) {
     case SYS_munmap: return "munmap";
     case SYS_mprotect: return "mprotect";
     case SYS_madvise: return "madvise";
+    case SYS_fadvise64: return "fadvise";
     case SYS_sched_yield: return "sched_yield";
     case SYS_sched_setaffinity: return "sched_setaffinity";
     case SYS_clone: return "clone";
@@ -68,6 +70,18 @@ inline std::string call_name(int number) {
 inline bool saves_to_disk(int number) {
     return number == SYS_fsync || number == SYS_fdatasync || number == SYS_sync || number == SYS_syncfs ||
            number == SYS_msync || number == SYS_sync_file_range;
+}
+
+// What a thread waits for on a socket: "waiting for ...".
+inline std::string peer_name(const autopsy_peer &p) {
+    if (p.family == AF_UNIX) return "another program, on a local socket";
+    if (p.family != AF_INET && p.family != AF_INET6) return "data on a socket";
+    if (p.port == 0) return "somebody to connect";
+    if (p.family == AF_INET6) return "port " + std::to_string(p.port) + " over the network (IPv6)";
+    char text[INET_ADDRSTRLEN] = "?";
+    const in_addr address{p.address};
+    inet_ntop(AF_INET, &address, text, sizeof text);
+    return std::string(text) + ":" + std::to_string(p.port) + " over the network";
 }
 
 inline unsigned futex_command(const autopsy_call &c) {

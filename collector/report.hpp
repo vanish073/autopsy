@@ -135,7 +135,7 @@ inline std::vector<Cause> causes_of_waiting(const RequestLedger &r) {
 }
 
 inline std::string disk_cause(const BlockedOn &b) {
-    const std::string in = b.call == AUTOPSY_NO_CALL ? "to load a page of memory" : "in " + call_name(b.call);
+    const std::string in = "in " + call_name(b.call);
     return b.device ? "waiting for the disk, " + in : "waiting for the file system, " + in;
 }
 
@@ -157,8 +157,25 @@ inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
             break;
         case BlockedOn::Kind::Timer: add("sleeping because it asked to (" + call_name(b.call) + ")", b.length_ns()); break;
         case BlockedOn::Kind::Disk: add(disk_cause(b), b.length_ns()); break;
+        case BlockedOn::Kind::Network: {
+            std::uint32_t resends = 0;  // on all waits for this peer, so that they share one line
+            for (const BlockedOn &other : r.blocks)
+                if (other.kind == b.kind && other.peer == b.peer) resends += other.resends;
+            // Not "lost": the answer may have been lost instead, or just been late.
+            add("waiting for " + b.peer +
+                    (resends == 0   ? ""
+                     : resends == 1 ? "; TCP sent a packet again"
+                                    : "; TCP sent " + std::to_string(resends) + " packets again"),
+                b.length_ns());
+            break;
+        }
+        case BlockedOn::Kind::PageFault: add("waiting for the disk, to load a page of memory", b.length_ns()); break;
         case BlockedOn::Kind::Call: add("in the system call " + call_name(b.call), b.length_ns()); break;
-        case BlockedOn::Kind::NoCall: add("not in a system call", b.length_ns()); break;
+        // Seen in practice: it touched memory, and another thread of the program
+        // was changing the memory map at that moment. Not proven each time.
+        case BlockedOn::Kind::NoCall:
+            add("not in a system call; usually waiting for its turn to use the program's memory map", b.length_ns());
+            break;
         }
     }
     return causes.sorted();
@@ -231,9 +248,9 @@ inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
 inline std::string write_requests(const std::string &path, const ThreadLedgers &ledgers) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return "cannot create " + path;
-    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns,quota_ns,behind_ns,free_ns,disk_ns\n", f);
+    std::fputs("id,tid,begin_ns,end_ns,on_cpu_ns,runnable_ns,blocked_ns,unknown_ns,trusted,lock_ns,signal_ns,timer_ns,call_ns,no_call_ns,quota_ns,behind_ns,free_ns,disk_ns,network_ns,resends,page_fault_ns\n", f);
     for (const RequestLedger &r : ledgers.slow_requests())
-        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", static_cast<unsigned long long>(r.id),
+        std::fprintf(f, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu\n", static_cast<unsigned long long>(r.id),
                      r.inner_tid, static_cast<unsigned long long>(r.begin_ns),
                      static_cast<unsigned long long>(r.end_ns),
                      static_cast<unsigned long long>(r.spent_ns(Spent::OnCpu)),
@@ -248,7 +265,9 @@ inline std::string write_requests(const std::string &path, const ThreadLedgers &
                      static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Quota)),
                      static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Behind)),
                      static_cast<unsigned long long>(r.waited_ns(Waited::Cause::Free)),
-                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Disk)));
+                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Disk)),
+                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::Network)), r.resends(),
+                     static_cast<unsigned long long>(r.blocked_ns(BlockedOn::Kind::PageFault)));
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok ? "" : "cannot write " + path;
 }
@@ -277,6 +296,8 @@ inline std::string write_blame(const std::string &path, const ThreadLedgers &led
         for (const BlockedOn &b : r.blocks) {
             for (const Held &h : b.held) row(r.id, "held", h.begin_ns, h.end_ns, h.holder);
             if (b.kind == BlockedOn::Kind::Signal) row(r.id, "signal", b.begin_ns, b.end_ns, b.woken_by);
+            if (b.kind == BlockedOn::Kind::Network) row(r.id, "network", b.begin_ns, b.end_ns, {0, b.peer});
+            if (b.kind == BlockedOn::Kind::PageFault) row(r.id, "page", b.begin_ns, b.end_ns, {});
             if (b.kind == BlockedOn::Kind::Disk) row(r.id, b.device ? "device" : "filesystem", b.begin_ns, b.end_ns, {});
         }
     }
@@ -303,6 +324,11 @@ inline int report(const Recording &recording, const Analysis &analysis, double t
     if (ledgers.pauses() > 0)
         std::printf("\nCPU quota: the program was paused %llu times, and CPUs it wanted stood still for it for %.3f ms.\n",
                     static_cast<unsigned long long>(ledgers.pauses()), ms(ledgers.paused_cpu_ns()));
+    if (ledgers.resends() > 0)
+        std::printf("\nNetwork: TCP sent %llu packets again on this program's connections, %llu of them while no thread was\n"
+                    "waiting for an answer there.\n",
+                    static_cast<unsigned long long>(ledgers.resends()),
+                    static_cast<unsigned long long>(ledgers.resends_nobody_waited()));
     if (has_requests) print_requests(ledgers, threshold_ms);
 
     std::uint64_t unfinished = 0, unbalanced = 0, untrusted = 0, unexplained = 0;

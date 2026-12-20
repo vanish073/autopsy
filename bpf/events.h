@@ -25,6 +25,8 @@ enum autopsy_event_type {
 	EV_MOVE,      // `task`, still waiting, was moved to the queue of another CPU
 	EV_PAUSE,     // a CPU quota ran out: the kernel pauses `group` on `cpu`
 	EV_RESUME,    // ... and lets it run again
+	EV_RESEND,    // TCP sent a packet again on one of our connections; see `peer`.
+	              // `task` is empty: this happens in a timer, whoever was running
 };
 
 // The kernel's state bit for a thread that will never run again.
@@ -47,6 +49,17 @@ struct autopsy_call {
 	__u64 arg0;  // futex: the address of the lock
 	__u32 arg2;  // futex wait: the expected value; futex wake: how many to wake
 	__u32 has_arg3;  // futex wait: 1 = there is a timeout
+};
+
+// The network connection a thread waits on.
+struct autopsy_peer {
+	__u64 socket;   // which one; only good for comparing. 0 = not a socket
+	__u32 address;  // the other end, IPv4, as sent on the wire. 0 = none or not IPv4
+	__u16 port;     // the other end; 0 = none, for example while waiting for a caller
+	__u8 family;    // AF_INET, AF_INET6, AF_UNIX, ...
+	__u8 is_tcp;
+	__u32 resends;  // TCP: packets sent again so far, the kernel's own count
+	__u32 pad;
 };
 
 struct autopsy_event {
@@ -75,7 +88,11 @@ struct autopsy_event {
 	// EV_SWITCH: 1 = `task` goes to sleep and the kernel says it waits for a disk.
 	__u8 waits_for_disk;
 	__u8 pad[3];
-	struct autopsy_task running;
+	union {
+		struct autopsy_task running;
+		// EV_SWITCH, when `task` goes to sleep in a call on a socket. EV_RESEND.
+		struct autopsy_peer peer;
+	};
 
 	union {
 		// EV_SWITCH, only when `task` leaves for good: the kernel's own

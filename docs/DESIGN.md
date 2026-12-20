@@ -162,8 +162,8 @@ Three rules shape it:
 | `request_start` / `request_end` in the target binary | uprobe | request boundaries | M2 |
 | `sched_migrate_task` | `tp_btf` | a waiting thread is moved to another CPU's queue | M3 |
 | `throttle_cfs_rq` / `unthrottle_cfs_rq` | `fexit` / `fentry` | CPU-quota pause windows per (cgroup, CPU) | M3 |
-| `tcp_sendmsg` / `tcp_recvmsg` | kprobe | which socket a thread is using | M3 |
-| `tcp:tcp_retransmit_skb` | tracepoint | a retransmit on a socket | M3 |
+| `tcp_retransmit_skb` | `tp_btf` | a packet sent again on one of our connections | M3 |
+| `tcp_destroy_sock` | `tp_btf` | a connection is gone; forget it | M3 |
 
 `tp_btf` programs receive real kernel pointers (`struct task_struct *`) that
 the verifier understands through BTF, so fields are read directly and the
@@ -216,6 +216,12 @@ When `prev` blocks, the probe inspects it once:
 - `prev->in_iowait` says the kernel considers this a disk wait. It is only the
   second piece of evidence: in Shift 10 it was off for 79 to 90% of the time
   blocked in `fsync` on two disks.
+
+- If the call works on one socket (`recv*`, `send*`, `read`, `write`, `connect`,
+  `accept`), the probe follows the file number to the socket and notes the other
+  end and the kernel's count of packets sent again. It also remembers the
+  connection, so that a later resend, which happens in a timer while any thread
+  may be running, can be linked to the thread that waits.
 
 This puts zero cost on the system-call fast path: nothing is attached to
 syscall entry at all. Checked in Shift 8: sleeps, locks, signals and timeouts
@@ -313,8 +319,9 @@ thread was doing before Autopsy attached.
 | paused by cgroup CPU quota | RUNNABLE ∩ throttle window of T's cgroup on T's CPU | throttle kprobes; cross-check `cpu.stat` | the quota |
 | blocked on lock | BLOCKED in `futex` (a wait operation) | syscall number + op | the waker, only if the waker was itself inside `futex` |
 | blocked on disk | BLOCKED in `fsync` and its relatives, or `in_iowait` set | syscall number, flag | "the disk" if the flag is set, else "the file system" (its journal) |
-| blocked on network | BLOCKED in `recv*`/`send*`/`poll`/`epoll_wait` | syscall number | retransmit count for the socket |
-| page fault | BLOCKED, not in a syscall | `orig_ax == −1` | — |
+| blocked on network | BLOCKED in a call on one socket | syscall number and the socket behind its file number | the other end; packets our side sent again |
+| page fault | BLOCKED, not in a syscall, `in_iowait` set | `orig_ax == −1`, flag | the disk |
+| memory map | BLOCKED, not in a syscall, flag not set | `orig_ax == −1` | — (usually the program's memory map; not proven each time) |
 | blocked, other | every other BLOCKED interval | syscall name printed | — |
 
 "Blocked, other" is a real line, not an error. Unknown time is shown as
@@ -393,7 +400,8 @@ functions: stable symbols for the uprobes.
 |-------|-----------|---------------------------------|
 | lock convoy | helper thread holds a mutex for a fixed time | time around `lock()`; holder tid and hold interval |
 | slow disk | `fsync` on ext4 on a loop device behind `dm-delay` | time around `fsync()` |
-| packet loss | `tc netem loss` on loopback | time around `send`/`recv`; kernel retransmit counters |
+| packet loss | `tc netem loss` on the loopback of a private network namespace | time around the call to another server; `TCP_INFO` retransmit counters |
+| page fault | pages of a mapped file, dropped from memory first | time around touching them; the kernel's count of major faults |
 | CPU quota | server in a cgroup with a tight `cpu.max` | wall time − thread CPU time of a burn loop; `cpu.stat` delta |
 | noisy neighbour | CPU hog pinned to the same core | wall time − thread CPU time of a burn loop |
 
@@ -425,8 +433,10 @@ predict by hand.
 - x86-64 only (the saved-register trick is architecture-specific).
 - One target process.
 - Hypervisor steal time is counted as on-CPU.
-- `read`/`write` on a socket and on a file share a syscall number; without
-  `in_iowait` they land in "blocked, other".
+- `read`/`write` on a file without `in_iowait` land in "blocked, other".
+- `poll`, `select` and `epoll_wait` watch many sockets and are listed by name
+  only (bugs.md, B36).
+- Packets the *other* side has to send again are not seen; the wait is.
 - A quota on any control group above the target's is followed too, up to 16
   levels. Tested with hand-made events only, not on a real parent group.
 - The control groups are looked up when the program starts. If it is moved to

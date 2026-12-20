@@ -30,6 +30,8 @@ struct BlockedOn {
         Signal,  // another thread had to tell it to go on (condition variable, semaphore, join, ...)
         Timer,   // it asked to sleep for a while
         Disk,    // the kernel's flag says so, or it is in a call like fsync
+        Network, // in a call on one socket: for data, for room to send, for a connection
+        PageFault,  // it touched memory that had to be loaded from the disk first
         Call,    // inside some other system call
         NoCall,  // not in a system call at all
     };
@@ -39,6 +41,8 @@ struct BlockedOn {
     std::uint64_t begin_ns = 0, end_ns = 0;
     std::vector<Held> held;  // Lock: who held it, in order, without gaps
     bool device = false;     // Disk: the flag was set, so it waited for the device itself
+    std::string peer;        // Network: the other end
+    std::uint32_t resends = 0;  // Network: packets TCP sent again during this wait
     Other woken_by;          // Signal: who woke it; no name if it was not a thread on purpose
 
     std::uint64_t length_ns() const { return end_ns - begin_ns; }
@@ -112,6 +116,11 @@ struct RequestLedger {
         std::uint64_t sum = 0;
         for (const BlockedOn &b : blocks)
             if (b.kind == kind) sum += b.length_ns();
+        return sum;
+    }
+    std::uint32_t resends() const {
+        std::uint32_t sum = 0;
+        for (const BlockedOn &b : blocks) sum += b.resends;
         return sum;
     }
     std::uint64_t waited_ns(Waited::Cause cause) const {

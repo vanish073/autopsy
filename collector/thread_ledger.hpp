@@ -52,6 +52,8 @@ struct ThreadLedger {
     std::optional<OpenRequest> request;  // the one it is working on now
     autopsy_call sleeps_in{};            // BLOCKED: the call it went to sleep in
     bool waits_for_disk = false;         // BLOCKED: the kernel's flag at that moment
+    autopsy_peer peer{};                 // BLOCKED: the socket it waits on, if any
+    std::uint32_t resends = 0;           // ... and packets sent again on it since then
 
     // RUNNABLE: the CPU it queues for, and the causes of this wait so far.
     std::uint32_t queue_cpu = 0;
@@ -91,6 +93,7 @@ public:
         case EV_RESUME: changes_quota(e); break;
         case EV_WAKEUP: wakes(e); break;
         case EV_EXIT: exits(e); break;
+        case EV_RESEND: sends_again(e); break;
         case EV_REQ_START: starts_request(e); break;
         case EV_REQ_END: ends_request(e); break;
         default: orphans_++;
@@ -113,6 +116,11 @@ public:
     // waiting for it; that is also how the kernel counts (cpu.stat).
     std::uint64_t pauses() const { return pauses_; }
     std::uint64_t paused_cpu_ns() const { return paused_cpu_ns_; }
+
+    // Packets TCP sent again on our connections: all of them, and those during
+    // which no thread was waiting on the connection.
+    std::uint64_t resends() const { return resends_; }
+    std::uint64_t resends_nobody_waited() const { return resends_unseen_; }
 
     const std::vector<RequestLedger> &slow_requests() const { return slow_requests_; }  // in order of their end
     std::uint64_t requests() const { return requests_; }                // complete ones, fast and slow
@@ -297,6 +305,10 @@ private:
         if (t->state == ThreadState::Running && !dead && !e.runnable) {
             t->sleeps_in = e.call;
             t->waits_for_disk = e.waits_for_disk;
+            t->peer = e.peer;
+            t->resends = 0;
+            // Those from before the wait, for example while connecting.
+            if (e.peer.is_tcp) resends_unseen_ += new_resends(e.peer);
             if (waits_for_mutex(e.call)) locks_[e.call.arg0].waiters++;
         }
         const ThreadState next = dead         ? ThreadState::Gone
@@ -352,6 +364,7 @@ private:
         if (t.waits_for_disk || saves_to_disk(b.call)) {
             b.kind = BlockedOn::Kind::Disk;
             b.device = t.waits_for_disk;
+            if (b.call == AUTOPSY_NO_CALL) b.kind = BlockedOn::Kind::PageFault;
         } else if (b.call == SYS_nanosleep || b.call == SYS_clock_nanosleep) {
             b.kind = BlockedOn::Kind::Timer;
         } else if (waits_for_mutex(t.sleeps_in)) {
@@ -364,6 +377,10 @@ private:
             // Name the waker only if it was waking this very address. If not,
             // the wait timed out and "the waker" is a bystander (bugs.md, B15).
             if (wakes_address(wakeup.call, b.address)) b.woken_by = other(wakeup.other);
+        } else if (t.peer.socket != 0) {
+            b.kind = BlockedOn::Kind::Network;
+            b.peer = peer_name(t.peer);
+            b.resends = t.resends;
         } else {
             b.kind = b.call == AUTOPSY_NO_CALL ? BlockedOn::Kind::NoCall : BlockedOn::Kind::Call;
         }
@@ -410,6 +427,30 @@ private:
         const auto it = locks_.find(t.sleeps_in.arg0);
         if (it != locks_.end() && --it->second.waiters == 0) locks_.erase(it);
         t.sleeps_in = {};
+    }
+
+    // How many more than last time. A lower count means a new connection that got
+    // the address of an old one.
+    std::uint32_t new_resends(const autopsy_peer &p) {
+        std::uint32_t &seen = resends_seen_[p.socket];
+        const std::uint32_t fresh = p.resends >= seen ? p.resends - seen : p.resends;
+        seen = p.resends;
+        resends_ += fresh;
+        return fresh;
+    }
+
+    // TCP sent a packet again. Whoever waits on that connection at the moment is
+    // affected. The event carries the kernel's running count, so even a lost
+    // event would not be missed for long.
+    void sends_again(const autopsy_event &e) {
+        const std::uint32_t fresh = new_resends(e.peer);
+        bool somebody_waits = false;
+        for (ThreadLedger &t : threads_)
+            if (t.state == ThreadState::Blocked && t.peer.socket == e.peer.socket) {
+                t.resends += fresh;
+                somebody_waits = true;
+            }
+        if (!somebody_waits) resends_unseen_ += fresh;
     }
 
     void exits(const autopsy_event &e) {
@@ -472,6 +513,8 @@ private:
     std::unordered_map<std::uint64_t, Lock> locks_;  // by address
     std::unordered_map<std::uint32_t, Cpu> cpus_;
     std::uint64_t pauses_ = 0, paused_cpu_ns_ = 0;
+    std::unordered_map<std::uint64_t, std::uint32_t> resends_seen_;  // by socket
+    std::uint64_t resends_ = 0, resends_unseen_ = 0;
     std::vector<RequestLedger> slow_requests_;
     std::uint64_t requests_ = 0, broken_requests_ = 0;
     std::vector<ThreadLedger> threads_;                         // in order of appearance

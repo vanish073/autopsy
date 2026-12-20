@@ -302,3 +302,53 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Symptom:** Autopsy reported 118 ms of disk time for a request, the server 90 ms.
 - **Cause:** the server started its stopwatch after the small write that comes before `fsync`, on the assumption that a write only goes to memory. Sometimes the write has to wait for the disk too.
 - **Fix:** the stopwatch covers both. Autopsy had been right.
+
+## B34 — Waits outside a system call are not always for the disk
+
+- **Symptom:** in one run with page faults, Autopsy reported 941 ms of waiting for pages; the server's stopwatch, allowing for CPU time only, said 1,716 ms.
+- **First guess, wrong:** that the server timed its own preparation (throwing the pages out of memory) as well. It did, and that is fixed, but four new runs still failed.
+- **Cause:** a thread that touches memory can also have to wait for its turn to use the program's memory map, which all threads share. Call stacks recorded from the kernel show both: 1,010 sleeps for a page from the disk, 7 for the memory map.
+- **Fix:** the two are separate lines in the ledger. The second says "usually", because Autopsy knows only that the thread slept outside a system call without the disk flag, not which lock it wanted.
+
+## B35 — The disk check had to guess how long a thread waited for a CPU
+
+- **Symptom:** on a busy machine the check failed although Autopsy was right, or passed only after "allowing for" a wait that Autopsy itself had reported. That is no independent check.
+- **Fix:** the server now reads the kernel's own count of that wait (`/proc/thread-self/schedstat`) before and after the fault. The true time is stopwatch minus CPU time minus that. Eight runs (page faults, calls, fsync, reads): median error at most 0.35%, 3 of 1,491 requests more than 10% off.
+
+## B36 — Waiting on many sockets at once is not recognised as network (open)
+
+- **What happens:** `poll`, `select` and `epoll_wait` watch a list of connections. Autopsy follows only calls on one socket, so these show as "in epoll_wait", without the other end or the packets sent again.
+- **Effect:** correct but less helpful for servers built around an event loop. The testbed uses one thread per connection and is not affected.
+
+## B37 — A few threads per run disagree with the kernel by 1 to 4 ms (open)
+
+- **Symptom:** in testbed runs on a busy machine, some of the 32 threads miss the 1% limit against the kernel's totals, so the run ends with DISAGREES. The number of turns is right every time; only the times differ, typically by 1 to 4 ms per thread, once by 16 ms.
+- **Is it new?** Shift 10's version does it too, in both directions. Six alternating runs each: 21 of 192 threads with the old version, 34 of 192 with the new one, 12 of those in a single run. That is too uneven to call the two equal.
+- **What speaks against the new probes:** under `storm`, with thousands of turns per thread, their cost would add up. Four runs each: the new version's median error per turn was -0.03 to +0.14 µs, the old one's -1.95 to +0.15 µs.
+- **Cause:** not known. First guess, wrong: that the kernel subtracts CPU time taken by Windows. This kernel is built without that (`CONFIG_PARAVIRT_TIME_ACCOUNTING` is off).
+- **To do:** before Shift 12, repeat on a quiet machine, with Docker and browsers closed.
+
+## B38 — The load generator gave up before the server was up (fixed)
+
+- **Symptom:** one run never ended. The server waited for clients, and the load generator was gone.
+- **Cause:** most likely it gave up. It tried to connect for about 2 seconds; on that run Autopsy needed about 4 to start the server. Its error message was not kept, so this rests on the times.
+- **Fix:** it now tries for 10 seconds.
+
+## B39 — Other programs' resent packets were counted as ours (fixed)
+
+- **Symptom:** in the first run with packet loss every request had the right number of resends, but the total for the program was 167 and the kernel's was 119.
+- **Cause:** when one thread leaves the CPU and another gets it, the probe looked up the connection of the one leaving, even if only the other one was ours. So the load generator's and the backend's connections were followed too: 40 of 156 resend events.
+- **Fix:** only our own threads' connections are noted. A connection is also forgotten when the kernel removes it, because its address can be used again for a stranger's. Resends from before a thread first waits, for example while connecting, are now counted too.
+
+## B40 — The server read its clocks one after another, and could lose the CPU in between (fixed)
+
+- **Symptom:** one network wait was 4.66 ms according to Autopsy and 1.76 ms according to the server.
+- **Cause:** the server read how long it had queued for a CPU, then lost the CPU for 2.9 ms, and only then started its stopwatch. Those 2.9 ms were subtracted from a time that never contained them. The recorded events show it.
+- **Fix:** it reads the queue counter before and after the clocks and starts again if it changed.
+- **What is left:** about 1 request in 1,000 is still off for another reason: the kernel says it queued 5.7 ms, the events say 0.55 ms. That looks like B37.
+
+## B41 — The server stopped counting resends before its connections were closed (fixed)
+
+- **Symptom:** after B39 the totals were still 5 or 6 too high in three runs.
+- **Cause:** closing a connection takes packets too, and they can get lost. These resends came 0.2 seconds or more after the thread had ended, when the server had already read the counter. Without them the totals were equal: 99, 102 and 99.
+- **Fix:** the server ends its connections, waits until the other side has confirmed, and then reads the counter. Since then the totals are equal in 10 of 10 runs, 1,037 resends together.

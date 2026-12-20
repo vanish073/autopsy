@@ -8,6 +8,8 @@
 //   --inject      a fault to add on purpose, see faults/inject.hpp
 //   --dir         where the disk faults keep their files (default /var/tmp); it
 //                 must be on the disk to be tested
+//   --backend     port of the server that `call` asks (default 7272); a second
+//                 copy of this program will do
 //   --truth       write one line per request: what really happened
 //   --holds       write one line each time a thread held the shared lock
 //   --until-idle  exit once every client has disconnected
@@ -19,6 +21,9 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/signalfd.h>
@@ -67,6 +72,9 @@ struct Truth {
     // request has one: the time lock() took.
     std::int64_t fault_begin_ns, fault_ns;
     std::int64_t fault_cpu_ns;      // CPU time spent inside it
+    std::int64_t fault_queue_ns;    // time spent in it waiting for a CPU, by the kernel's own count
+    long resends;                   // `call`: packets this side sent again during it
+    long major_faults;              // pages loaded from the disk during it
 };
 
 struct Hold {
@@ -78,6 +86,7 @@ struct Options {
     std::int64_t work_ns = 200'000;
     std::optional<testbed::Fault> fault;
     std::string truth_path, holds_path, dir = "/var/tmp";
+    std::uint16_t backend_port = 7272;
     bool until_idle = false;
 };
 
@@ -87,21 +96,29 @@ class DiskFile {
 public:
     static constexpr std::size_t kBlock = 4096, kRead = 65536, kSize = 64 * kRead;
 
-    DiskFile(const std::string &dir, bool for_reading) {
+    // `kind`: the fault it is for, "fsync", "read" or "pagefault".
+    DiskFile(const std::string &dir, const std::string &kind) {
         std::string path = dir + "/autopsy-XXXXXX";
         fd_ = mkostemp(path.data(), O_CLOEXEC);
         if (fd_ < 0) fail("cannot create a file in --dir");
         unlink(path.c_str());
         if (posix_memalign(&buffer_, kBlock, kRead) != 0) fail("memory");
         std::memset(buffer_, 'a', kRead);
-        if (!for_reading) return;
+        if (kind == "fsync") return;
         for (std::size_t at = 0; at < kSize; at += kRead)
             if (pwrite(fd_, buffer_, kRead, static_cast<off_t>(at)) != static_cast<ssize_t>(kRead)) fail("write");
         if (fsync(fd_) != 0) fail("fsync");
+        if (kind == "pagefault") {
+            map_ = mmap(nullptr, kSize, PROT_READ, MAP_PRIVATE, fd_, 0);
+            // Without this the kernel loads the neighbours of each page too.
+            if (map_ == MAP_FAILED || madvise(map_, kSize, MADV_RANDOM) != 0) fail("mmap");
+            return;
+        }
         // O_DIRECT goes to the disk itself, never to a copy in memory.
         if (fcntl(fd_, F_SETFL, O_DIRECT) != 0) fail("O_DIRECT");
     }
     ~DiskFile() {
+        if (map_ && map_ != MAP_FAILED) munmap(map_, kSize);
         close(fd_);
         std::free(buffer_);
     }
@@ -121,6 +138,16 @@ public:
             fail("read");
         next_ += 7 * kRead;
     }
+    // Throws the pages out of this program, then out of memory altogether. This
+    // can wait for the kernel, but not for a page: keep it out of the measurement.
+    void drop_pages() {
+        if (madvise(map_, kSize, MADV_DONTNEED) != 0 || posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED) != 0)
+            fail("drop pages");
+    }
+    void touch_pages() {
+        for (int i = 0; i < 8; i++, next_ += 37 * kBlock)
+            if (static_cast<const volatile char *>(map_)[next_ % kSize] != 'a') fail("page content");
+    }
 
 private:
     [[noreturn]] static void fail(const char *what) {
@@ -128,7 +155,7 @@ private:
         std::exit(1);
     }
     int fd_ = -1;
-    void *buffer_ = nullptr;
+    void *buffer_ = nullptr, *map_ = nullptr;
     std::size_t next_ = 0;
 };
 
@@ -138,6 +165,9 @@ struct Connection {
     std::vector<Truth> truth;  // written only by its own thread, like `holds`
     std::vector<Hold> holds;
     std::unique_ptr<DiskFile> file;  // for the disk faults
+    int schedstat = -1;              // this thread's /proc/.../schedstat
+    int backend = -1;                // for `call`: its own connection to the other server
+    long resends = 0;                // packets sent again on both, over their whole life
     std::thread thread;
 };
 
@@ -228,13 +258,70 @@ struct Shared {
     std::unique_ptr<Signaller> signaller;
 };
 
+// How long this thread has waited for a CPU in its life, says the scheduler.
+std::int64_t queue_time_so_far(int schedstat) {
+    char text[128] = {};
+    long long on_cpu = 0, waited = 0;
+    if (pread(schedstat, text, sizeof text - 1, 0) <= 0 || std::sscanf(text, "%lld %lld", &on_cpu, &waited) != 2) {
+        std::perror("server: schedstat");
+        std::exit(1);
+    }
+    return waited;
+}
+
+struct Reading {
+    std::int64_t time_ns, cpu_ns, queue_ns;
+};
+
+// The three clocks at the same moment. If the thread lost its CPU between two of
+// them they do not belong together (bugs.md, B40), so read them again.
+Reading read_clocks(int schedstat) {
+    for (;;) {
+        const std::int64_t queued = queue_time_so_far(schedstat);
+        const Reading r{clock_now_ns(CLOCK_MONOTONIC), clock_now_ns(CLOCK_THREAD_CPUTIME_ID), queued};
+        if (queue_time_so_far(schedstat) == queued) return r;
+    }
+}
+
+// Packets sent again on this connection since it was opened, says the kernel.
+long resends_so_far(int fd) {
+    tcp_info info{};
+    socklen_t length = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return 0;
+    return info.tcpi_total_retrans;
+}
+
+// All packets sent again in the connection's life. Saying goodbye can take some
+// too, so end it first and wait until the other side has confirmed that.
+long resends_in_total(int fd) {
+    shutdown(fd, SHUT_WR);
+    for (int i = 0; i < 1000; i++) {
+        tcp_info info{};
+        socklen_t length = sizeof info;
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0) break;
+        if (info.tcpi_state == TCP_FIN_WAIT2 || info.tcpi_state == TCP_TIME_WAIT || info.tcpi_state == TCP_CLOSE)
+            return info.tcpi_total_retrans;
+        sleep_for(10'000'000);
+    }
+    std::fprintf(stderr, "server: a connection did not close within 10 s; its count of resends may be too low\n");
+    return resends_so_far(fd);
+}
+
+long major_faults_so_far() {
+    rusage usage{};
+    getrusage(RUSAGE_THREAD, &usage);
+    return usage.ru_majflt;
+}
+
 void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t) {
     constexpr std::int64_t kNormalHoldNs = 20'000;
     t.hit = fault.hits(t.id);
     if (!t.hit && fault.kind != "lock") return;
-    const std::int64_t cpu_begin = clock_now_ns(CLOCK_THREAD_CPUTIME_ID);
-
-    t.fault_begin_ns = clock_now_ns(CLOCK_MONOTONIC);
+    if (fault.kind == "pagefault") c.file->drop_pages();
+    const long resends_before = c.backend >= 0 ? resends_so_far(c.backend) : 0;
+    const long faults_before = major_faults_so_far();
+    const Reading before = read_clocks(c.schedstat);
+    t.fault_begin_ns = before.time_ns;
     if (fault.kind == "sleep") {
         sleep_for(fault.amount_ns);
     } else if (fault.kind == "signal") {
@@ -244,6 +331,14 @@ void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t
         c.file->save();
     } else if (fault.kind == "read") {
         c.file->read_from_disk();
+    } else if (fault.kind == "pagefault") {
+        c.file->touch_pages();
+    } else if (fault.kind == "call") {
+        testbed::Message m{t.id};
+        if (!testbed::send_message(c.backend, m) || !testbed::receive_message(c.backend, m) || m.id != t.id) {
+            std::fprintf(stderr, "server: the backend failed\n");
+            std::exit(1);
+        }
     } else if (fault.kind == "timeout") {
         std::mutex mutex;
         std::condition_variable never;
@@ -261,18 +356,31 @@ void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t
         shared.lock.unlock();
         return;
     }
-    t.fault_ns = clock_now_ns(CLOCK_MONOTONIC) - t.fault_begin_ns;
-    t.fault_cpu_ns = clock_now_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_begin;
+    const Reading after = read_clocks(c.schedstat);
+    t.fault_ns = after.time_ns - before.time_ns;
+    t.fault_cpu_ns = after.cpu_ns - before.cpu_ns;
+    t.fault_queue_ns = after.queue_ns - before.queue_ns;
+    t.resends = c.backend >= 0 ? resends_so_far(c.backend) - resends_before : 0;
+    t.major_faults = major_faults_so_far() - faults_before;
 }
 
 void serve(Connection &c, const Options &options, Shared &shared, std::atomic<int> &open_connections, int wake_fd) {
     c.tid = static_cast<pid_t>(syscall(SYS_gettid));
-    if (options.fault && (options.fault->kind == "fsync" || options.fault->kind == "read"))
-        c.file = std::make_unique<DiskFile>(options.dir, options.fault->kind == "read");
+    c.schedstat = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+    const std::string fault = options.fault ? options.fault->kind : "";
+    if (fault == "fsync" || fault == "read" || fault == "pagefault")
+        c.file = std::make_unique<DiskFile>(options.dir, fault);
+    if (fault == "call") {
+        c.backend = testbed::connect_to(options.backend_port);
+        if (c.backend < 0) {
+            std::perror("server: cannot reach the backend");
+            std::exit(1);
+        }
+    }
     testbed::Message m{};
     while (testbed::receive_message(c.fd, m)) {
         request_start(m.id);
-        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, false, 0, 0, 0};
+        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, false, 0, 0, 0, 0, 0, 0};
         const std::int64_t cpu_begin = clock_now_ns(CLOCK_THREAD_CPUTIME_ID);
 
         burn_cpu(options.work_ns);
@@ -285,6 +393,9 @@ void serve(Connection &c, const Options &options, Shared &shared, std::atomic<in
         c.truth.push_back(t);
         if (!sent) break;
     }
+    c.resends = resends_in_total(c.fd) + (c.backend >= 0 ? resends_in_total(c.backend) : 0);
+    if (c.backend >= 0) close(c.backend);
+    close(c.schedstat);
     if (open_connections.fetch_sub(1) == 1) {
         const char last = 1;
         if (write(wake_fd, &last, 1) != 1) std::perror("wake main thread");
@@ -294,13 +405,15 @@ void serve(Connection &c, const Options &options, Shared &shared, std::atomic<in
 bool write_truth(const std::string &path, const std::vector<std::unique_ptr<Connection>> &connections) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return false;
-    std::fputs("id,tid,start_ns,end_ns,cpu_ns,hit,fault_begin_ns,fault_ns,fault_cpu_ns\n", f);
+    std::fputs("id,tid,start_ns,end_ns,cpu_ns,hit,fault_begin_ns,fault_ns,fault_cpu_ns,fault_queue_ns,resends,major_faults\n", f);
     for (const auto &c : connections)
         for (const Truth &t : c->truth)
-            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%d,%lld,%lld,%lld\n", static_cast<unsigned long long>(t.id), c->tid,
+            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%d,%lld,%lld,%lld,%lld,%ld,%ld\n", static_cast<unsigned long long>(t.id), c->tid,
                          static_cast<long long>(t.start_ns), static_cast<long long>(t.end_ns),
                          static_cast<long long>(t.cpu_ns), t.hit ? 1 : 0, static_cast<long long>(t.fault_begin_ns),
-                         static_cast<long long>(t.fault_ns), static_cast<long long>(t.fault_cpu_ns));
+                         static_cast<long long>(t.fault_ns), static_cast<long long>(t.fault_cpu_ns),
+                         static_cast<long long>(t.fault_queue_ns),
+                         t.resends, t.major_faults);
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok;
 }
@@ -370,6 +483,9 @@ bool parse_options(int argc, char **argv, Options &o) {
             o.holds_path = value;
         } else if (name == "--dir") {
             o.dir = value;
+        } else if (name == "--backend") {
+            if (!parse_number(value, 1, 65535, number)) return false;
+            o.backend_port = static_cast<std::uint16_t>(number);
         } else if (name == "--inject") {
             o.fault = testbed::parse_fault(value);
             if (!o.fault) return false;
@@ -391,8 +507,8 @@ int main(int argc, char **argv) {
     Options options;
     if (!parse_options(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [--port N] [--work-us N] [--inject sleep|lock|signal|timeout=50ms@1%%] [--inject fsync|read@10%%]\n"
-                     "       [--truth FILE] [--holds FILE] [--dir DIR] [--until-idle]\n",
+                     "usage: %s [--port N] [--work-us N] [--inject sleep|lock|signal|timeout=50ms@1%%] [--inject fsync|read|pagefault|call@10%%]\n"
+                     "       [--truth FILE] [--holds FILE] [--dir DIR] [--backend PORT] [--until-idle]\n",
                      argv[0]);
         return 2;
     }
@@ -473,6 +589,9 @@ int main(int argc, char **argv) {
     if (const auto after = read_quota_pauses(); after && quota_before && after->periods > quota_before->periods)
         std::printf("server: cpu.stat says: CPU quota used up in %lld periods, paused for %.3f ms\n",
                     after->periods - quota_before->periods, static_cast<double>(after->usec - quota_before->usec) / 1e3);
+    long resends = 0;
+    for (const auto &c : connections) resends += c->resends;
+    if (resends > 0) std::printf("server: the kernel counted %ld packets sent again on its connections\n", resends);
     if (shared.signaller) std::printf("server: signals come from thread %d\n", shared.signaller->tid());
     if (!options.holds_path.empty() && !write_holds(options.holds_path, connections)) return fail("holds file");
     if (!options.truth_path.empty() && !write_truth(options.truth_path, connections)) return fail("truth file");

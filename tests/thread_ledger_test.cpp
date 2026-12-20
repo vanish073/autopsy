@@ -260,7 +260,7 @@ void blame() {
     };
     CHECK(disk_wait({SYS_fsync, 0, 0, 0, 0}, false).kind == Kind::Disk && !disk_wait({SYS_fsync, 0, 0, 0, 0}, false).device);
     CHECK(disk_wait({SYS_fsync, 0, 0, 0, 0}, true).device && disk_wait({SYS_pread64, 0, 0, 0, 0}, true).kind == Kind::Disk);
-    CHECK(disk_wait({AUTOPSY_NO_CALL, 0, 0, 0, 0}, true).kind == Kind::Disk);
+    CHECK(disk_wait({AUTOPSY_NO_CALL, 0, 0, 0, 0}, true).kind == Kind::PageFault);
     CHECK(disk_wait({SYS_read, 0, 0, 0, 0}, false).kind == Kind::Call);
 
     // A queue. 901 holds the lock from the start until 100. 900 (from 10) and
@@ -384,6 +384,62 @@ void waits_for_cpu() {
     CHECK(w.waits.size() == 1 && same(w.waits.at(0), Cause::Behind, "x50", 6, 30, 36));
 }
 
+autopsy_peer connection(__u64 socket, __u32 resends) {
+    autopsy_peer p{};
+    p.socket = socket;
+    p.family = AF_INET;
+    p.address = htonl(INADDR_LOOPBACK);
+    p.port = 7272;
+    p.is_tcp = 1;
+    p.resends = resends;
+    return p;
+}
+autopsy_event resend(__u64 time, __u64 socket, __u32 count) {
+    autopsy_event e{};
+    e.type = EV_RESEND;
+    e.time_ns = time;
+    e.peer = connection(socket, count);
+    return e;
+}
+
+void network() {
+    using Kind = autopsy::BlockedOn::Kind;
+    const autopsy_call recv{SYS_recvfrom, 0, 5, 0, 0};
+    const auto receives = [&](__u64 time, __u32 who, __u64 socket, __u32 resends) {
+        autopsy_event e = sleeps_in(time, who, recv);
+        e.peer = connection(socket, resends);
+        return e;
+    };
+    // 900 waits on socket 1 from 10 to 60 and again from 70 to 80, 901 on
+    // socket 2 throughout. Socket 1 had 3 resends before; nobody waited then.
+    // One event (count 4) was lost on the way; the count makes up for it. The
+    // resend at 65 hits nobody, the one on socket 3 belongs to no wait at all.
+    const auto l = run({exec(0, 900), born(0, 901), gets_cpu(0, 901), starts(1, 900, 1), starts(1, 901, 2),
+                        receives(5, 901, 2, 0), receives(10, 900, 1, 3), resend(30, 1, 5), resend(35, 2, 1),
+                        wakes_with(60, 900, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}), gets_cpu(61, 900), resend(65, 1, 6),
+                        receives(70, 900, 1, 6), wakes_with(80, 900, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}),
+                        gets_cpu(81, 900), ends(85, 900, 1), wakes_with(90, 901, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}),
+                        gets_cpu(91, 901), ends(95, 901, 2), dies(99, 900), dies(99, 901)});
+    CHECK(l.impossible() == 0 && l.slow_requests().size() == 2);
+    const autopsy::RequestLedger a = l.slow_requests().at(0), b = l.slow_requests().at(1);
+    CHECK(a.trusted() && a.blocks.size() == 2 && a.blocks[0].kind == Kind::Network && a.blocked_ns(Kind::Network) == 60);
+    CHECK(a.blocks.at(0).peer == "127.0.0.1:7272 over the network");
+    CHECK(a.blocks.at(0).resends == 2 && a.blocks.at(1).resends == 0 && a.resends() == 2 && b.resends() == 1);
+    CHECK(l.resends() == 7 && l.resends_nobody_waited() == 4);
+
+    // Socket 1 is closed and its address used again: the count starts over.
+    const auto again = run({exec(0, 900), receives(10, 900, 1, 3), wakes_with(20, 900, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}),
+                            gets_cpu(21, 900), receives(30, 900, 1, 0), resend(35, 1, 1),
+                            wakes_with(40, 900, 0, {AUTOPSY_NO_CALL, 0, 0, 0, 0}), gets_cpu(41, 900), dies(50, 900)});
+    CHECK(again.resends() == 4 && again.resends_nobody_waited() == 3);
+
+    autopsy_peer p = connection(1, 0);
+    p.port = 0;
+    CHECK(autopsy::peer_name(p) == "somebody to connect");
+    p.family = AF_UNIX;
+    CHECK(autopsy::peer_name(p) == "another program, on a local socket");
+}
+
 // The comparison with the kernel: what it accepts, and what it must not.
 void kernel_check() {
     const auto agrees = [](__u64 cpu, __u64 runnable, __u64 after_wakeup, __u64 kernel_cpu, __u64 kernel_runnable) {
@@ -438,6 +494,7 @@ int main() {
     requests();
     blame();
     waits_for_cpu();
+    network();
     kernel_check();
     recordings();
     if (failures == 0) std::puts("thread_ledger_test: ok");

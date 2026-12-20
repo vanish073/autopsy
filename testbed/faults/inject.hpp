@@ -11,6 +11,11 @@
 //                               reached the disk. How long that takes is up to
 //                               the disk.
 //   --inject read@10%           10% read 64 KB from the disk, not from memory
+//   --inject pagefault@10%      10% touch 8 pages of a file that is mapped into
+//                               memory but has to be loaded from the disk first
+//   --inject call@10%           10% ask another server (--backend) and wait for
+//                               the answer. How long that takes is up to it and
+//                               to the network.
 //
 // Which requests are hit depends only on the request id, so the same ids are
 // hit in every run and anyone can work out which ones they were.
@@ -39,16 +44,16 @@ struct Fault {
 };
 
 // Reads "kind=<number>ms@<number>%", or "kind@<number>%" for the faults whose
-// length is up to the disk. Empty if the text is malformed.
+// length is up to something else. Empty if the text is malformed.
 inline std::optional<Fault> parse_fault(const std::string &text) {
     char kind[16] = {};
     double amount_ms = 0, percent = 0;
     int used = 0;
-    for (const char *const disk_fault : {"fsync", "read"}) {
-        const std::string format = std::string(disk_fault) + "@%lf%%%n";
+    for (const char *const open_ended : {"fsync", "read", "pagefault", "call"}) {
+        const std::string format = std::string(open_ended) + "@%lf%%%n";
         if (std::sscanf(text.c_str(), format.c_str(), &percent, &used) == 1) {
             if (used != static_cast<int>(text.size()) || !(percent > 0 && percent <= 100)) return std::nullopt;
-            return Fault{disk_fault, 0, percent};
+            return Fault{open_ended, 0, percent};
         }
     }
     if (std::sscanf(text.c_str(), "%15[a-z]=%lfms@%lf%%%n", kind, &amount_ms, &percent, &used) != 3 ||

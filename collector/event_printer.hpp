@@ -60,8 +60,11 @@ public:
         case EV_MOVE:
             line(e, "MOVE", e.task, "still waiting, now for CPU " + std::to_string(e.queue_cpu));
             break;
-        case EV_PAUSE: quota_line(e, "PAUSE", "CPU quota used up: our threads may not run on this CPU"); break;
-        case EV_RESUME: quota_line(e, "RESUME", "new CPU quota: our threads may run on this CPU again"); break;
+        case EV_PAUSE: plain_line(e, "PAUSE", "CPU quota used up: our threads may not run on this CPU"); break;
+        case EV_RESUME: plain_line(e, "RESUME", "new CPU quota: our threads may run on this CPU again"); break;
+        case EV_RESEND:
+            plain_line(e, "RESEND", "TCP sent a packet again on one of our connections");
+            break;
         default:
             line(e, "?", e.task, "unknown event type " + std::to_string(e.type));
         }
@@ -80,7 +83,7 @@ private:
                      what, shown_id(who), detail.c_str());
     }
 
-    void quota_line(const autopsy_event &e, const char *what, const char *detail) const { line(e, what, e.task, detail); }
+    void plain_line(const autopsy_event &e, const char *what, const char *detail) const { line(e, what, e.task, detail); }
 
     // Our own threads are shown with the id they have inside WSL, the one `ps`
     // and `pattern` print.

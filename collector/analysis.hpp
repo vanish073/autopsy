@@ -45,7 +45,8 @@ private:
         // A switch between two others is sent only while one of ours waits.
         const bool bystander = !about_target && e.type == EV_SWITCH && ledgers_.somebody_waits_for(e.cpu);
         bystanders_ += bystander;
-        foreign_ += !about_target && !bystander && e.type != EV_PAUSE && e.type != EV_RESUME;
+        foreign_ += !about_target && !bystander && e.type != EV_PAUSE && e.type != EV_RESUME &&
+                    e.type != EV_RESEND;
         ledgers_.add(e);
     }
 

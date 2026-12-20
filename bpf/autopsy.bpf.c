@@ -5,6 +5,7 @@
 
 #include "vmlinux.h"
 #include <bpf/bpf_core_read.h>
+#include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
@@ -40,6 +41,16 @@ struct {
 	__type(key, __u32);
 	__type(value, struct waker_note);
 } wakers SEC(".maps");
+
+// The TCP connections our threads have waited on. A packet is sent again from a
+// timer, while some unrelated thread is running, so the connection is the only
+// link to us. The oldest ones are forgotten when the map is full.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u8);
+} connections SEC(".maps");
 
 // Which of our threads wait for a CPU, and how many per CPU. While one waits,
 // every switch on that CPU is of interest: it shows who was served instead.
@@ -135,6 +146,62 @@ static __always_inline void describe_call(struct autopsy_call *out, struct task_
 	out->arg1 = (__u32)regs->si;
 	out->arg2 = (__u32)regs->dx;
 	out->has_arg3 = regs->r10 != 0;
+}
+
+static __always_inline void describe_socket(struct autopsy_peer *out, struct sock *sk)
+{
+	out->socket = (__u64)sk;
+	out->family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	if (out->family != 2 /* AF_INET */ && out->family != 10 /* AF_INET6 */)
+		return;
+	out->port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	if (out->family == 2)
+		out->address = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+	out->is_tcp = BPF_CORE_READ(sk, sk_protocol) == 6 /* IPPROTO_TCP */;
+	if (out->is_tcp)
+		out->resends = BPF_CORE_READ((struct tcp_sock *)sk, total_retrans);
+}
+
+// If `task` sleeps in a call that works on one socket, say which. The call's
+// first argument is the number of an open file; the thread's table of open files
+// leads from there to the socket. read() and write() also work on other files.
+static __always_inline void describe_peer(struct autopsy_peer *out, struct task_struct *task,
+					  __s32 call, __u64 number)
+{
+	struct fdtable *table;
+	struct file **files;
+	struct file *file = NULL;
+	struct socket *socket;
+	struct sock *sk;
+	__u8 yes = 1;
+	__u64 key;
+
+	switch (call) {
+	case 0: case 1: case 19: case 20:    // read, write, readv, writev
+	case 42: case 43: case 288:          // connect, accept, accept4
+	case 44: case 45: case 46: case 47:  // sendto, recvfrom, sendmsg, recvmsg
+	case 299: case 307:                  // recvmmsg, sendmmsg
+		break;
+	default:
+		return;
+	}
+	number = (__u32)number;
+	table = BPF_CORE_READ(task, files, fdt);
+	if (number >= BPF_CORE_READ(table, max_fds))
+		return;
+	files = BPF_CORE_READ(table, fd);
+	bpf_probe_read_kernel(&file, sizeof(file), &files[number]);
+	if ((BPF_CORE_READ(file, f_inode, i_mode) & 0170000) != 0140000)
+		return;  // not a socket
+	socket = BPF_CORE_READ(file, private_data);
+	sk = BPF_CORE_READ(socket, sk);
+	if (!sk)
+		return;
+	describe_socket(out, sk);
+	if (out->is_tcp) {
+		key = out->socket;
+		bpf_map_update_elem(&connections, &key, &yes, BPF_ANY);
+	}
 }
 
 // The thread's id in its own PID namespace, which is what programs inside WSL
@@ -292,6 +359,9 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 	} else if (!e->runnable) {
 		describe_call(&e->call, prev);
 		e->waits_for_disk = BPF_CORE_READ_BITFIELD(prev, in_iowait);
+		// Not for strangers: their connections are none of our business.
+		if (is_target(prev))
+			describe_peer(&e->peer, prev, e->call.number, e->call.arg0);
 	}
 	send(e);
 	return 0;
@@ -417,6 +487,36 @@ int BPF_PROG(on_resume, struct cfs_rq *queue)
 {
 	if (BPF_CORE_READ(queue, throttled))
 		quota_event(EV_RESUME, queue);
+	return 0;
+}
+
+// ---- network ---------------------------------------------------------------
+// TCP got no answer in time and sends a packet again.
+SEC("tp_btf/tcp_retransmit_skb")
+int BPF_PROG(on_resend, struct sock *sk)
+{
+	__u64 now = bpf_ktime_get_ns();
+	__u64 key = (__u64)sk;
+	struct autopsy_event *e;
+
+	if (!bpf_map_lookup_elem(&connections, &key))
+		return 0;
+	e = new_event(EV_RESEND, now);
+	if (!e)
+		return 0;
+	describe_socket(&e->peer, sk);
+	send(e);
+	return 0;
+}
+
+// The connection is gone. The kernel may use its address for the next one, which
+// need not be ours.
+SEC("tp_btf/tcp_destroy_sock")
+int BPF_PROG(on_socket_gone, struct sock *sk)
+{
+	__u64 key = (__u64)sk;
+
+	bpf_map_delete_elem(&connections, &key);
 	return 0;
 }
 

@@ -45,22 +45,6 @@ void sleep_until(std::int64_t when_ns) {
     }
 }
 
-int connect_to(long port) {
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<std::uint16_t>(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const int on = 1;
-    if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0 ||
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
 double ms(std::int64_t ns) { return static_cast<double>(ns) / 1e6; }
 
 // The value that a fraction `q` of the sorted numbers do not exceed.
@@ -117,10 +101,10 @@ int main(int argc, char **argv) {
     // server may have been started a moment ago: give it two seconds.
     std::vector<int> sockets;
     for (int attempt = 0; static_cast<long>(sockets.size()) < o.connections;) {
-        const int fd = connect_to(o.port);
+        const int fd = testbed::connect_to(static_cast<std::uint16_t>(o.port));
         if (fd >= 0) {
             sockets.push_back(fd);
-        } else if (errno != ECONNREFUSED || ++attempt > 200) {
+        } else if (errno != ECONNREFUSED || ++attempt > 1000) {
             std::perror("connect");
             return 1;
         } else {
