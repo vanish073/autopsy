@@ -1,10 +1,13 @@
 // The testbed server: one thread per connection, and that thread handles each
 // of the connection's requests from start to finish.
 //
-//   server [--port N] [--work-us N] [--inject sleep=50ms@1%] [--truth FILE] [--until-idle]
+//   server [--port N] [--work-us N] [--inject KIND=50ms@1%]
+//          [--truth FILE] [--holds FILE] [--until-idle]
 //
 //   --work-us     CPU time every request burns (default 200)
+//   --inject      a fault to add on purpose, see faults/inject.hpp
 //   --truth       write one line per request: what really happened
+//   --holds       write one line each time a thread held the shared lock
 //   --until-idle  exit once every client has disconnected
 //
 // The truth is measured by the server itself and is what Autopsy is judged
@@ -19,13 +22,18 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -51,21 +59,29 @@ struct Truth {
     std::uint64_t id;
     std::int64_t start_ns, end_ns;  // CLOCK_MONOTONIC, the clock of Autopsy's events
     std::int64_t cpu_ns;            // CPU time this thread used in between
-    std::int64_t injected_ns;       // how long the injected fault really took, or 0
+    bool hit;                       // was this request chosen for the fault?
+    // The wait caused by the fault, as this thread saw it. For `lock` every
+    // request has one: the time lock() took.
+    std::int64_t fault_begin_ns, fault_ns;
+};
+
+struct Hold {
+    std::int64_t begin_ns, end_ns;  // right after lock(), right before unlock()
 };
 
 struct Options {
     std::uint16_t port = testbed::kDefaultPort;
     std::int64_t work_ns = 200'000;
     std::optional<testbed::Fault> fault;
-    std::string truth_path;
+    std::string truth_path, holds_path;
     bool until_idle = false;
 };
 
 struct Connection {
     int fd = -1;
     pid_t tid = 0;
-    std::vector<Truth> truth;  // written only by its own thread
+    std::vector<Truth> truth;  // written only by its own thread, like `holds`
+    std::vector<Hold> holds;
     std::thread thread;
 };
 
@@ -76,25 +92,126 @@ void burn_cpu(std::int64_t amount_ns) {
         for (int i = 0; i < 200; i++) sink = sink + i;
 }
 
-// Returns how long the fault really took.
-std::int64_t suffer(const testbed::Fault &fault) {
-    const std::int64_t begin = clock_now_ns(CLOCK_MONOTONIC);
-    timespec left{fault.amount_ns / 1'000'000'000, fault.amount_ns % 1'000'000'000};
+void sleep_for(std::int64_t ns) {
+    timespec left{ns / 1'000'000'000, ns % 1'000'000'000};
     while (nanosleep(&left, &left) != 0 && errno == EINTR) {
     }
-    return clock_now_ns(CLOCK_MONOTONIC) - begin;
 }
 
-void serve(Connection &c, const Options &options, std::atomic<int> &open_connections, int wake_fd) {
+// Wakes requests that wait for a signal, each after the same delay.
+class Signaller {
+public:
+    explicit Signaller(std::int64_t delay_ns) : delay_ns_(delay_ns), thread_([this] { run(); }) {}
+    ~Signaller() {
+        {
+            std::lock_guard guard(mutex_);
+            stop_ = true;
+        }
+        changed_.notify_one();
+        thread_.join();
+    }
+
+    // Blocks the caller until the helper thread has signalled it.
+    void wait_for_signal() {
+        Waiter w;
+        {
+            std::lock_guard guard(mutex_);
+            queue_.push_back({&w, clock_now_ns(CLOCK_MONOTONIC) + delay_ns_});
+        }
+        changed_.notify_one();
+        std::unique_lock guard(w.mutex);
+        w.ready.wait(guard, [&w] { return w.done; });
+    }
+
+    pid_t tid() const { return tid_; }
+
+private:
+    struct Waiter {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool done = false;
+    };
+    struct Entry {
+        Waiter *waiter;
+        std::int64_t due_ns;
+    };
+
+    void run() {
+        tid_ = static_cast<pid_t>(syscall(SYS_gettid));
+        std::unique_lock guard(mutex_);
+        for (;;) {
+            changed_.wait(guard, [this] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) return;
+            const Entry next = queue_.front();
+            queue_.pop_front();
+            guard.unlock();
+            sleep_for(std::max<std::int64_t>(0, next.due_ns - clock_now_ns(CLOCK_MONOTONIC)));
+            {
+                // Signal while holding the mutex: the waiter lives on the stack
+                // of the request, which must not return before we are done.
+                std::lock_guard waiter_guard(next.waiter->mutex);
+                next.waiter->done = true;
+                next.waiter->ready.notify_one();
+            }
+            guard.lock();
+        }
+    }
+
+    std::int64_t delay_ns_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Entry> queue_;
+    bool stop_ = false;
+    std::atomic<pid_t> tid_{0};
+    std::thread thread_;
+};
+
+// What the requests share.
+struct Shared {
+    std::mutex lock;
+    std::unique_ptr<Signaller> signaller;
+};
+
+void suffer(const testbed::Fault &fault, Shared &shared, Connection &c, Truth &t) {
+    constexpr std::int64_t kNormalHoldNs = 20'000;
+    t.hit = fault.hits(t.id);
+    if (!t.hit && fault.kind != "lock") return;
+
+    t.fault_begin_ns = clock_now_ns(CLOCK_MONOTONIC);
+    if (fault.kind == "sleep") {
+        sleep_for(fault.amount_ns);
+    } else if (fault.kind == "signal") {
+        shared.signaller->wait_for_signal();
+    } else if (fault.kind == "timeout") {
+        std::mutex mutex;
+        std::condition_variable never;
+        std::unique_lock guard(mutex);
+        never.wait_for(guard, std::chrono::nanoseconds(fault.amount_ns), [] { return false; });
+    } else {
+        shared.lock.lock();
+        const std::int64_t got_it = clock_now_ns(CLOCK_MONOTONIC);
+        t.fault_ns = got_it - t.fault_begin_ns;
+        if (t.hit)
+            sleep_for(fault.amount_ns);  // the classic mistake: something slow while holding a lock
+        else
+            burn_cpu(kNormalHoldNs);
+        c.holds.push_back({got_it, clock_now_ns(CLOCK_MONOTONIC)});
+        shared.lock.unlock();
+        return;
+    }
+    t.fault_ns = clock_now_ns(CLOCK_MONOTONIC) - t.fault_begin_ns;
+}
+
+void serve(Connection &c, const Options &options, Shared &shared, std::atomic<int> &open_connections, int wake_fd) {
     c.tid = static_cast<pid_t>(syscall(SYS_gettid));
     testbed::Message m{};
     while (testbed::receive_message(c.fd, m)) {
         request_start(m.id);
-        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, 0};
+        Truth t{m.id, clock_now_ns(CLOCK_MONOTONIC), 0, 0, false, 0, 0};
         const std::int64_t cpu_begin = clock_now_ns(CLOCK_THREAD_CPUTIME_ID);
 
         burn_cpu(options.work_ns);
-        if (options.fault && options.fault->hits(m.id)) t.injected_ns = suffer(*options.fault);
+        if (options.fault) suffer(*options.fault, shared, c, t);
         const bool sent = testbed::send_message(c.fd, m);
 
         t.cpu_ns = clock_now_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_begin;
@@ -112,12 +229,25 @@ void serve(Connection &c, const Options &options, std::atomic<int> &open_connect
 bool write_truth(const std::string &path, const std::vector<std::unique_ptr<Connection>> &connections) {
     std::FILE *f = std::fopen(path.c_str(), "w");
     if (!f) return false;
-    std::fputs("id,tid,start_ns,end_ns,cpu_ns,injected_ns\n", f);
+    std::fputs("id,tid,start_ns,end_ns,cpu_ns,hit,fault_begin_ns,fault_ns\n", f);
     for (const auto &c : connections)
         for (const Truth &t : c->truth)
-            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%lld\n", static_cast<unsigned long long>(t.id), c->tid,
+            std::fprintf(f, "%llu,%d,%lld,%lld,%lld,%d,%lld,%lld\n", static_cast<unsigned long long>(t.id), c->tid,
                          static_cast<long long>(t.start_ns), static_cast<long long>(t.end_ns),
-                         static_cast<long long>(t.cpu_ns), static_cast<long long>(t.injected_ns));
+                         static_cast<long long>(t.cpu_ns), t.hit ? 1 : 0, static_cast<long long>(t.fault_begin_ns),
+                         static_cast<long long>(t.fault_ns));
+    const bool ok = !std::ferror(f);
+    return std::fclose(f) == 0 && ok;
+}
+
+bool write_holds(const std::string &path, const std::vector<std::unique_ptr<Connection>> &connections) {
+    std::FILE *f = std::fopen(path.c_str(), "w");
+    if (!f) return false;
+    std::fputs("tid,begin_ns,end_ns\n", f);
+    for (const auto &c : connections)
+        for (const Hold &h : c->holds)
+            std::fprintf(f, "%d,%lld,%lld\n", c->tid, static_cast<long long>(h.begin_ns),
+                         static_cast<long long>(h.end_ns));
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok;
 }
@@ -147,9 +277,13 @@ bool parse_options(int argc, char **argv, Options &o) {
             o.work_ns = number * 1000;
         } else if (name == "--truth") {
             o.truth_path = value;
+        } else if (name == "--holds") {
+            o.holds_path = value;
         } else if (name == "--inject") {
             o.fault = testbed::parse_fault(value);
-            if (!o.fault || o.fault->kind != "sleep") return false;
+            if (!o.fault || (o.fault->kind != "sleep" && o.fault->kind != "lock" && o.fault->kind != "signal" &&
+                             o.fault->kind != "timeout"))
+                return false;
         } else {
             return false;
         }
@@ -168,7 +302,8 @@ int main(int argc, char **argv) {
     Options options;
     if (!parse_options(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [--port N] [--work-us N] [--inject sleep=50ms@1%%] [--truth FILE] [--until-idle]\n",
+                     "usage: %s [--port N] [--work-us N] [--inject sleep|lock|signal|timeout=50ms@1%%]\n"
+                     "       [--truth FILE] [--holds FILE] [--until-idle]\n",
                      argv[0]);
         return 2;
     }
@@ -196,6 +331,10 @@ int main(int argc, char **argv) {
     std::printf("server: listening on 127.0.0.1:%d\n", options.port);
     std::fflush(stdout);
 
+    Shared shared;
+    if (options.fault && options.fault->kind == "signal") {
+        shared.signaller = std::make_unique<Signaller>(options.fault->amount_ns);
+    }
     std::vector<std::unique_ptr<Connection>> connections;
     std::atomic<int> open_connections{0};
     const autopsy::ClockPair begin = autopsy::read_clock_pair();
@@ -218,8 +357,8 @@ int main(int argc, char **argv) {
             Connection &c = *connections.back();
             c.fd = fd;
             open_connections++;
-            c.thread = std::thread([&c, &options, &open_connections, wake = idle_pipe[1]] {
-                serve(c, options, open_connections, wake);
+            c.thread = std::thread([&c, &options, &shared, &open_connections, wake = idle_pipe[1]] {
+                serve(c, options, shared, open_connections, wake);
             });
             continue;  // look for more connections before deciding to leave
         }
@@ -237,10 +376,12 @@ int main(int argc, char **argv) {
     for (const auto &c : connections) {
         close(c->fd);
         requests += c->truth.size();
-        for (const Truth &t : c->truth) hit += t.injected_ns > 0;
+        for (const Truth &t : c->truth) hit += t.hit;
     }
     std::printf("server: %zu requests on %zu connections, %zu with an injected fault, clock skew %+.0f ppm\n",
                 requests, connections.size(), hit, skew);
+    if (shared.signaller) std::printf("server: signals come from thread %d\n", shared.signaller->tid());
+    if (!options.holds_path.empty() && !write_holds(options.holds_path, connections)) return fail("holds file");
     if (!options.truth_path.empty() && !write_truth(options.truth_path, connections)) return fail("truth file");
     if (!autopsy::skew_acceptable(skew)) {
         std::fprintf(stderr, "INVALID: the clock was adjusted too much during this run.\n");

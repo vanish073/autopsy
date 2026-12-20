@@ -141,7 +141,7 @@ set_tests_properties(spsc_queue_tsan PROPERTIES ENVIRONMENT TSAN_OPTIONS=halt_on
 set_tests_properties(spsc_queue_stress spsc_queue_tsan PROPERTIES TIMEOUT 120)
 
 add_executable(thread_ledger_test tests/thread_ledger_test.cpp)
-target_include_directories(thread_ledger_test PRIVATE collector bpf)
+target_include_directories(thread_ledger_test PRIVATE collector bpf common)
 add_test(NAME thread_ledger COMMAND thread_ledger_test)
 
 # The pipeline test, also in a ThreadSanitizer build.

@@ -6,6 +6,7 @@
 //
 //   -t ms      a request is slow if it took at least this long (default 10)
 //   -c file    write the slow requests as a table (CSV)
+//   -l file    write who is blamed for each wait in them (CSV)
 //   -n count   also print the first `count` events
 //   -a         with requests: print the table of all threads too
 //   -o file    save the recording
@@ -144,7 +145,7 @@ int usage(const char *self) {
     std::fprintf(stderr,
                  "usage: sudo %s [options] [-o file] [-b bytes] -- program [args...]\n"
                  "       %s [options] -r file\n"
-                 "options: [-t slow_ms] [-c csv_file] [-n events] [-a]\n",
+                 "options: [-t slow_ms] [-c csv_file] [-l csv_file] [-n events] [-a]\n",
                  self, self);
     return 2;
 }
@@ -292,14 +293,15 @@ int main(int argc, char **argv) {
     long ring_bytes = 0;  // 0 = the size compiled into the probes
     double slow_ms = 10;
     bool slow_given = false, all_threads = false;
-    std::string save_to, replay_from, csv_to;
+    std::string save_to, replay_from, csv_to, blame_to;
     int opt;
-    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:a")) != -1) {
+    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:l:a")) != -1) {
         char *end = nullptr;
         switch (opt) {
         case 'o': save_to = optarg; break;
         case 'r': replay_from = optarg; break;
         case 'c': csv_to = optarg; break;
+        case 'l': blame_to = optarg; break;
         case 'a': all_threads = true; break;
         case 'n':
             events_to_print = std::strtol(optarg, &end, 10);
@@ -327,8 +329,9 @@ int main(int argc, char **argv) {
     // Both a live run and a replay end here.
     const auto finish = [&](const autopsy::Recording &recording, const autopsy::Analysis &analysis) {
         const int status = autopsy::report(recording, analysis, slow_ms, all_threads);
-        if (csv_to.empty()) return status;
-        const std::string problem = autopsy::write_requests(csv_to, analysis.ledgers());
+        std::string problem;
+        if (!csv_to.empty()) problem = autopsy::write_requests(csv_to, analysis.ledgers());
+        if (problem.empty() && !blame_to.empty()) problem = autopsy::write_blame(blame_to, analysis.ledgers());
         if (!problem.empty()) std::fprintf(stderr, "%s\n", problem.c_str());
         return problem.empty() ? status : 1;
     };

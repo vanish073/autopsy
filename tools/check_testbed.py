@@ -41,14 +41,14 @@ def main():
     cpu_ok = all(t["cpu_ns"] <= t["end_ns"] - t["start_ns"] + 1000 for t in truth.values())
     check(cpu_ok, "no request used more CPU time than it lasted")
 
-    hit = {i for i in both if truth[i]["injected_ns"] > 0}
+    hit = {i for i in both if truth[i]["hit"]}
     if percent > 0:
         share = 100 * len(hit) / len(both)
         # Three standard deviations of a fair draw.
         spread = 3 * (percent * (100 - percent) / len(both)) ** 0.5
         check(abs(share - percent) <= spread,
               f"{len(hit)} requests hit = {share:.2f}%, asked for {percent}% (chance allows +-{spread:.2f})")
-        took = [truth[i]["injected_ns"] / 1e6 for i in hit]
+        took = [truth[i]["fault_ns"] / 1e6 for i in hit]
         if took:
             check(min(took) >= delay_ms, f"every injected delay lasted at least {delay_ms} ms "
                                          f"(shortest {min(took):.3f}, longest {max(took):.3f})")

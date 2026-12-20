@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "events.h"
+#include "syscalls.hpp"
 
 static_assert(sizeof(autopsy_event) == 104, "kernel and collector must agree on the layout");
 static_assert(std::is_trivially_copyable_v<autopsy_event>);
@@ -98,8 +99,8 @@ private:
         // apart (bugs.md, B16).
         if (e.runnable) return "loses the CPU but still wants to run" + to;
         if (e.prev_state & AUTOPSY_STATE_DEAD) return "gone for good" + to;
-        if (e.prev_state & kInterruptible) return "goes to sleep" + to;
-        if (e.prev_state & kUninterruptible) return "goes to sleep (cannot be interrupted)" + to;
+        if (e.prev_state & kInterruptible) return "goes to sleep in " + call_name(e.call.number) + to;
+        if (e.prev_state & kUninterruptible) return "goes to sleep in " + call_name(e.call.number) + " (cannot be interrupted)" + to;
         char raw[16];
         std::snprintf(raw, sizeof raw, "0x%x", e.prev_state);
         return std::string("stopped, state ") + raw + to;

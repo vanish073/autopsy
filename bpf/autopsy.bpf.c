@@ -29,11 +29,15 @@ struct {
 
 // Sleeping thread -> who is waking it. Filled by sched_waking, emptied by
 // sched_wakeup a moment later.
+struct waker_note {
+	struct autopsy_task task;
+	struct autopsy_call call;
+};
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
 	__type(key, __u32);
-	__type(value, struct autopsy_task);
+	__type(value, struct waker_note);
 } wakers SEC(".maps");
 
 // ---- helpers ---------------------------------------------------------------
@@ -48,6 +52,27 @@ static __always_inline void describe(struct autopsy_task *out, struct task_struc
 	out->tid = task->pid;  // the kernel calls a thread id "pid"
 	out->tgid = task->tgid;
 	bpf_probe_read_kernel_str(out->comm, sizeof(out->comm), task->comm);
+}
+
+#define PF_KTHREAD 0x00200000
+
+// Which system call is the thread inside? On entry the kernel saves the user's
+// registers at the top of the thread's kernel stack, and they stay there until
+// the call returns. orig_ax holds the call's number, or -1 if the thread came
+// in some other way (a page fault, an interrupt).
+static __always_inline void describe_call(struct autopsy_call *out, struct task_struct *task)
+{
+	struct pt_regs *regs;
+
+	out->number = AUTOPSY_NO_CALL;
+	if (task->flags & PF_KTHREAD)
+		return;  // a kernel thread has no user registers
+	regs = (struct pt_regs *)bpf_task_pt_regs(task);
+	out->number = (__s32)regs->orig_ax;
+	out->arg0 = regs->di;
+	out->arg1 = (__u32)regs->si;
+	out->arg2 = (__u32)regs->dx;
+	out->has_arg3 = regs->r10 != 0;
 }
 
 // The thread's id in its own PID namespace, which is what programs inside WSL
@@ -153,6 +178,8 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 		e->kernel_on_cpu_ns = prev->se.sum_exec_runtime;
 		e->kernel_runnable_ns = prev->sched_info.run_delay;
 		e->kernel_turns = prev->sched_info.pcount;
+	} else if (!e->runnable) {
+		describe_call(&e->call, prev);
 	}
 	bpf_ringbuf_submit(e, 0);
 	return 0;
@@ -164,14 +191,17 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 SEC("tp_btf/sched_waking")
 int BPF_PROG(on_waking, struct task_struct *task)
 {
-	struct autopsy_task waker = {};
+	struct waker_note note = {};
+	struct task_struct *waker;
 	__u32 tid;
 
 	if (!is_target(task))
 		return 0;
 	tid = task->pid;
-	describe(&waker, bpf_get_current_task_btf());
-	bpf_map_update_elem(&wakers, &tid, &waker, BPF_ANY);
+	waker = bpf_get_current_task_btf();
+	describe(&note.task, waker);
+	describe_call(&note.call, waker);
+	bpf_map_update_elem(&wakers, &tid, &note, BPF_ANY);
 	return 0;
 }
 
@@ -181,7 +211,7 @@ SEC("tp_btf/sched_wakeup")
 int BPF_PROG(on_wakeup, struct task_struct *task)
 {
 	struct autopsy_event *e;
-	struct autopsy_task *waker;
+	struct waker_note *waker;
 	__u32 tid;
 
 	if (!is_target(task))
@@ -191,8 +221,11 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 	waker = bpf_map_lookup_elem(&wakers, &tid);
 	if (e) {
 		describe(&e->task, task);
-		if (waker)
-			e->other = *waker;
+		e->call.number = AUTOPSY_NO_CALL;
+		if (waker) {
+			e->other = waker->task;
+			e->call = waker->call;
+		}
 		bpf_ringbuf_submit(e, 0);
 	}
 	bpf_map_delete_elem(&wakers, &tid);

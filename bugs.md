@@ -24,7 +24,7 @@ found out, is part of the record.
 | B12 | Thread ids in kernel events are not the ids seen inside WSL | env | fixed | 2026-12-19, Shift 1 |
 | B13 | `perf sched latency` does not know the "preempted" state this kernel reports | tool | mitigated | 2026-12-19, Shift 1 |
 | B14 | Events and schedstat split the CPU between two threads slightly differently | ours | open | 2026-12-19, Shift 1 |
-| B15 | A wakeup from an interrupt looks as if a bystander thread did it | ours | open | 2026-12-19, Shift 2 |
+| B15 | A wakeup from an interrupt looks as if a bystander thread did it | ours | mitigated | 2026-12-19, Shift 2 |
 | B16 | The collector said "gave way" about threads that were pushed off the CPU | ours | fixed | 2026-12-19, Shift 2 |
 | B17 | ThreadSanitizer refuses to start on this kernel | tool | fixed | 2026-12-19, Shift 3 |
 | B18 | ThreadSanitizer hung instead of reporting a mistake it had found | tool | fixed | 2026-12-19, Shift 3 |
@@ -32,6 +32,11 @@ found out, is part of the record.
 | B20 | Autopsy misses about 1 µs per turn | ours | open | 2026-12-19, Shift 4 |
 | B21 | The first requests look up to 1.2 ms longer than they were | ours | accepted | 2026-12-19, Shift 7 |
 | B22 | Windows pauses the virtual CPUs, and Linux cannot see it | env | open | 2026-12-19, Shift 7 |
+| B23 | One run delivered events 60 ms out of order, more than the sorting window | env | mitigated | 2026-12-19, Shift 8 |
+| B24 | The check against the kernel was too strict for threads that hardly waited | ours | fixed | 2026-12-19, Shift 8 |
+| B25 | Autopsy can keep pushing the program it watches off the CPU | ours | open | 2026-12-19, Shift 8 |
+| B26 | Blaming the thread that did the waking is wrong in a queue | ours | fixed | 2026-12-19, Shift 8 |
+| B27 | The first version of the blame check asked the wrong question | ours | fixed | 2026-12-19, Shift 8 |
 
 ---
 
@@ -155,7 +160,8 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Cause:** when a sleep ends, a timer interrupt wakes the thread. To the kernel the "current thread" is then whoever was interrupted, who had nothing to do with it. Calling that thread the waker would be false blame.
 - **Why it is not simply fixed:** the probe would have to ask "am I inside an interrupt?". That answer is in a per-CPU kernel variable (`pcpu_hot.preempt_count`), and this kernel's type information lists no per-CPU variables, so BPF cannot read it the normal way.
 - **For now:** the collector prints "woken while X was running", not "woken by X". If the CPU was idle it says "interrupt".
-- **Must be settled by:** Shift 8, before any lock blame is reported.
+- **Settled in Shift 8, by other evidence:** each wakeup now also carries the system call the "waker" was in. A thread is named only if it was inside a `futex` wake call for the very address the sleeper waited on. In three runs with 34 timeouts each, none of the 102 named anybody; in four runs with 34 real signals each, all 136 named the right thread.
+- **What is left:** the raw event list still shows the bystander, worded "woken while X was running". A thread interrupted in the middle of waking the same address could still be named wrongly; not seen.
 
 ## B16 — The collector said "gave way" about threads that were pushed off the CPU
 
@@ -211,3 +217,40 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **What Autopsy does:** it compares with the kernel on every run and says DISAGREES. The requests themselves still matched the server's truth file in every run where both were recorded.
 - **To do:** Shifts 12 and 13 must run `pausecheck` first, close other Windows programs, repeat runs and use medians. The machine should be plugged in.
 - **Lesson:** the check against the kernel found this. The request numbers alone looked fine.
+
+## B23 — One run delivered events 60 ms out of order
+
+- **Symptom:** in one run of the `signal` fault, 121 events arrived out of order, up to 59.7 ms apart. The sorting window was 50 ms. The same run had 84 extra slow requests and threads that waited over 100 ms for a CPU.
+- **Cause, likely but not proven:** pauses of the virtual CPUs (B22). `pausecheck`, run shortly afterwards, saw pauses up to 12.9 ms and 12% of CPU time taken. The recording was overwritten by the next run, so it can no longer be examined.
+- **Change:** the window is now 250 ms. It only delays the analysis, not the watched program. Events that come later than that are still counted and make the run INCOMPLETE.
+- **Also seen in that run:** some connections' first two requests spent up to 46 ms blocked outside any system call, after the server had finished but before the end marker. That looks like B21, only much larger; not explained.
+- **Lesson:** keep the recording of a strange run under its own name before repeating it.
+
+## B24 — The check against the kernel was too strict for threads that hardly waited
+
+- **Symptom:** DISAGREES for threads whose CPU plus runnable time matched the kernel within 0.5%.
+- **Cause:** a CPU/runnable split that differs by the kernel's habit (B19) is accepted, plus 1% slack. The slack was 1% of the line being compared. When the kernel says a thread waited 0.015 ms, that is next to nothing, and 2.6 µs too much failed.
+- **Evidence:** of 9 disagreeing threads, 3 failed only for this reason, by 2.6 to 69 µs. The other 6 differ in total by 1.1 to 2.8% (B20, B22) and still fail, as they should.
+- **Fix:** the slack is 1% of the thread's CPU and runnable time together. A test checks that differences of 2%, unexplained or in the wrong direction, are still refused.
+
+## B25 — Autopsy can keep pushing the program it watches off the CPU
+
+- **Symptom:** a request's thread changed places with Autopsy about 18 times within 0.4 ms.
+- **Cause:** every event wakes Autopsy. If it wakes on the CPU of the watched thread, it pushes that thread off; that is a new event, which wakes Autopsy again, and so on.
+- **Size:** in 7 of 12 server runs it never happened; in the other five, 5 to 305 times. A `pattern contend` run with 17,075 events instead of about 1,370 was probably this too, but it was not recorded.
+- **Effect:** the reported waiting is real, but Autopsy caused it.
+- **To do:** Shift 13, which already plans to wake Autopsy once per batch of events instead of once per event.
+
+## B26 — Blaming the thread that did the waking is wrong in a queue
+
+- **Symptom:** the plan said "waker = holder". Checked against the server's log, that is right for only 7 to 8% of the waiting time.
+- **Cause:** when many threads queue for a lock, each is woken by the one just ahead of it. That one held the lock for an instant. The thread that held it for 50 ms is further up the queue.
+- **Fix:** Autopsy follows all the wakeups of a lock's waiters, not just the thread's own. Each one marks a change of hands, so a wait is cut into stretches, each with its own holder. That is right for 99.9% of the time during which somebody held the lock.
+- **What is left:** a thread that takes and frees the lock before the woken one gets there leaves no trace (about 0.1% of the time).
+
+## B27 — The first version of the blame check asked the wrong question
+
+- **Symptom:** the check said only 42% of the stretches named the right holder, while 95% of the blamed time was right.
+- **Cause:** it asked who held the lock in the exact middle of a stretch. Most stretches are short: about 50 µs of holding and 100 µs of handing over while the next thread wakes up. In the middle the lock was usually free, so there was no right answer.
+- **Fix:** the logged holder of a stretch is now the thread that held the lock longest during it. The check also prints how much of the blamed time the lock was free (2 to 5%).
+- **Note:** this changed a check after it had failed. The evidence for it: of the 5,681 rejected stretches, 4,728 had exactly one holder in the log, the blamed one, and only 84 plus 60 had other holders only.

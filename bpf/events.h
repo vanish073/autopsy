@@ -33,6 +33,17 @@ struct autopsy_task {
 	char comm[AUTOPSY_COMM_LEN];
 };
 
+// The system call a thread is inside, with the arguments that matter for
+// `futex`. Read from the registers the kernel saved when the thread entered.
+#define AUTOPSY_NO_CALL (-1)  // not in a system call, or not a user thread
+struct autopsy_call {
+	__s32 number;
+	__u32 arg1;  // futex: the operation
+	__u64 arg0;  // futex: the address of the lock
+	__u32 arg2;  // futex wait: the expected value; futex wake: how many to wake
+	__u32 has_arg3;  // futex wait: 1 = there is a timeout
+};
+
 struct autopsy_event {
 	__u64 time_ns;  // bpf_ktime_get_ns(), the same clock as CLOCK_MONOTONIC
 	__u32 type;     // enum autopsy_event_type
@@ -65,6 +76,9 @@ struct autopsy_event {
 			__u64 kernel_runnable_ns;
 			__u64 kernel_turns;
 		};
+		// EV_SWITCH, when `task` goes to sleep: the call it sleeps in.
+		// EV_WAKEUP: the call `other` was in when it did the waking.
+		struct autopsy_call call;
 		// EV_REQ_START, EV_REQ_END.
 		struct {
 			__u64 request_id;

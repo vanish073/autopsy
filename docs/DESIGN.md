@@ -211,8 +211,8 @@ When `prev` blocks, the probe inspects it once:
 - `prev->in_iowait` says the kernel considers this a disk wait.
 
 This puts zero cost on the system-call fast path: nothing is attached to
-syscall entry at all. **verify** in Shift 8. Fallback if it misbehaves: tag the
-thread in a map from `sys_enter_*` tracepoints for a fixed list of syscalls.
+syscall entry at all. Checked in Shift 8: sleeps, locks, signals and timeouts
+were all recognised from the saved registers.
 
 ### 4.4 Who woke it: two tracepoints, joined in the kernel
 
@@ -224,9 +224,9 @@ out, which would scramble event order.
 So: `sched_waking` writes `{waker tid, waker's syscall}` into a map keyed by
 the sleeper's tid. `sched_wakeup` reads that entry, deletes it, and emits a
 single WAKEUP event carrying both the correct waker and a timestamp that is
-always after the sleeper's switch-out. **verify** in Shift 8. Open problem: if
-an interrupt does the waking, the "current thread" is a bystander (bugs.md,
-B15).
+always after the sleeper's switch-out. Checked in Shift 8. If an interrupt does
+the waking, the "current thread" is a bystander; the waker's system call tells
+the two apart (bugs.md, B15).
 
 ### 4.5 Transport and loss
 
@@ -263,7 +263,7 @@ Records from different CPUs can land in the ring buffer slightly out of
 timestamp order (the timestamp is taken a moment before the slot is reserved,
 and Windows can pause a virtual CPU in between).
 The aggregator holds events in a min-heap and releases those older than
-`newest timestamp − window` (50 ms; it only delays the analysis, not the
+`newest timestamp − window` (250 ms; it only delays the analysis, not the
 target). An event that arrives older
 than what was already released is counted as `late`; a healthy run has zero.
 Measured under heavy load (Shift 7): about 1 event in 100 arrived out of order,
@@ -317,22 +317,28 @@ kernels, so this is tied to 6.6.
 
 ### 5.5 Lock blame, stated honestly
 
-The WAKEUP event says who woke the sleeper. For a mutex, the thread that
-unlocks is the one that issues the wake, so waker = the holder that just
-released. That inference is wrong when:
+**Is it a lock?** glibc waits for a contended mutex with a plain `FUTEX_WAIT`
+for the value 2 and no timeout. Condition variables, semaphores and joins use
+`FUTEX_WAIT_BITSET`. This is a fact about glibc, not a promise of the kernel, so
+the testbed checks both. Only the first kind is ever reported as "held by".
 
-- the wake came from an interrupt (a timeout): "current" is a bystander. Guard:
-  accept blame only if the waker was inside a `futex` call.
-- the sleeper waited on a condition variable: the waker signalled it, but did
-  not necessarily make it wait. The futex op and address are recorded; mapping
-  them to "mutex" or "condvar" is glibc-specific and is tested, not assumed.
-- the lock changed hands several times while the sleeper waited: each wait →
-  wake cycle is its own interval with its own waker, so the ledger lists
-  holders by time, not one name.
+**Who held it?** Not simply the thread that did the waking: in a queue that is
+the one just ahead, which may have held the lock for an instant (bugs.md, B26).
+While somebody waits, every unlock wakes a waiter. So the wakeups of *all* the
+lock's waiters show every change of hands, and a wait is cut into stretches,
+each with its own holder.
 
-The testbed's holder thread logs its own tid and hold interval. Blame accuracy
-is measured against that log (Shift 8), and the ledger prints "woken by" unless
-the evidence supports "held by".
+**When is nobody named?** If the waker was not inside a `futex` wake call for
+that very address. Then it was a bystander, for example after a timeout.
+
+**Known gaps:**
+- A thread that takes and frees the lock before the woken one gets there leaves
+  no trace. In the testbed this was about 0.1% of the time.
+- A stretch includes the moment the lock is free and being handed over.
+- Locks not built on this glibc pattern (spinlocks, `std::atomic::wait(2)`,
+  other runtimes) are not recognised, or are taken for one another.
+
+The testbed logs every hold, and `tools/check_blame.py` compares.
 
 ### 5.6 Tail-based retention
 

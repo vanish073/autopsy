@@ -64,7 +64,7 @@ def main():
     compare("total time", lambda i: found[i]["end_ns"] - found[i]["begin_ns"], lasted)
     compare("CPU time", lambda i: found[i]["on_cpu_ns"], lambda i: truth[i]["cpu_ns"])
     compare("blocked, against the injected sleep", lambda i: found[i]["blocked_ns"],
-            lambda i: truth[i]["injected_ns"])
+            lambda i: truth[i]["fault_ns"])
     print("requests: " + ("ok" if not failed else f"{failed} check(s) failed"))
     return 1 if failed else 0
 

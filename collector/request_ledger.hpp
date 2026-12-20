@@ -3,15 +3,49 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace autopsy {
 
 enum class Spent { OnCpu, Runnable, Blocked, Unknown };
 
+// Another thread that plays a part in a request's story.
+struct Other {
+    std::uint32_t tid = 0;  // as seen inside WSL; 0 = not a thread of the target
+    std::string name;       // empty = nobody can be named
+};
+
+// Part of a wait for a lock, during which one thread held it.
+struct Held {
+    Other holder;
+    std::uint64_t begin_ns, end_ns;
+};
+
+// Why a thread was blocked, as far as the evidence goes.
+struct BlockedOn {
+    enum class Kind {
+        Lock,    // a mutex
+        Signal,  // another thread had to tell it to go on (condition variable, semaphore, join, ...)
+        Timer,   // it asked to sleep for a while
+        Call,    // inside some other system call
+        NoCall,  // not in a system call at all
+    };
+    Kind kind = Kind::NoCall;
+    int call = -1;
+    std::uint64_t address = 0;  // Lock, Signal: what it waited on
+    std::uint64_t begin_ns = 0, end_ns = 0;
+    std::vector<Held> held;  // Lock: who held it, in order, without gaps
+    Other woken_by;          // Signal: who woke it; no name if it was not a thread on purpose
+
+    std::uint64_t length_ns() const { return end_ns - begin_ns; }
+};
+
 struct Interval {
     Spent as;
     std::uint64_t begin_ns, end_ns;
+    int why = -1;  // Blocked: index into the request's list of BlockedOn
     std::uint64_t length_ns() const { return end_ns - begin_ns; }
 };
 
@@ -23,12 +57,17 @@ struct OpenRequest {
     std::uint64_t lost_before = 0;        // events lost on the machine before it started
     std::uint64_t impossible_before = 0;  // impossible events on this thread before it started
     std::vector<Interval> intervals;
+    std::vector<BlockedOn> blocks;
 
     // The first interval usually began before the request did: only the part
     // inside the request counts.
     void add(Spent as, std::uint64_t begin, std::uint64_t end) {
         begin = std::max(begin, begin_ns);
-        if (end > begin) intervals.push_back({as, begin, end});
+        if (end > begin) intervals.push_back({as, begin, end, -1});
+    }
+    void add_blocked(BlockedOn why) {
+        intervals.push_back({Spent::Blocked, why.begin_ns, why.end_ns, static_cast<int>(blocks.size())});
+        blocks.push_back(std::move(why));
     }
 };
 
@@ -41,12 +80,19 @@ struct RequestLedger {
     bool incomplete = false;    // events were lost while it ran
     bool inconsistent = false;  // its events contradict each other
     std::vector<Interval> intervals;
+    std::vector<BlockedOn> blocks;
 
     std::uint64_t total_ns() const { return end_ns - begin_ns; }
     std::uint64_t spent_ns(Spent as) const {
         std::uint64_t sum = 0;
         for (const Interval &i : intervals)
             if (i.as == as) sum += i.length_ns();
+        return sum;
+    }
+    std::uint64_t blocked_ns(BlockedOn::Kind kind) const {
+        std::uint64_t sum = 0;
+        for (const BlockedOn &b : blocks)
+            if (b.kind == kind) sum += b.length_ns();
         return sum;
     }
     bool balanced() const {

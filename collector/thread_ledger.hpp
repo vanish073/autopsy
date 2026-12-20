@@ -15,6 +15,7 @@
 // can be tested with hand-made events and re-run on recorded ones.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include "events.h"
 #include "request_ledger.hpp"
+#include "syscalls.hpp"
 
 namespace autopsy {
 
@@ -47,6 +49,7 @@ struct ThreadLedger {
     std::uint64_t redundant_wakeups = 0;  // woken while already awake; harmless
 
     std::optional<OpenRequest> request;  // the one it is working on now
+    autopsy_call sleeps_in{};            // BLOCKED: the call it went to sleep in
 
     // The kernel's own totals, filled in when the thread is gone.
     std::uint64_t kernel_on_cpu_ns = 0, kernel_runnable_ns = 0, kernel_turns = 0;
@@ -100,6 +103,17 @@ public:
     }
 
 private:
+    // A mutex that at least one thread is waiting for right now.
+    struct Release {
+        Other by;
+        std::uint64_t time_ns;
+    };
+    struct Lock {
+        int waiters = 0;
+        std::vector<Release> releases;  // since the first of the current waiters arrived
+        std::size_t trim_at = 1024;
+    };
+
     bool ours(const autopsy_task &t) const { return t.tgid == tgid_; }
 
     ThreadLedger *find(const autopsy_task &who) {
@@ -144,7 +158,10 @@ private:
             now = t.since_ns;
         }
         const std::uint64_t spent = now - t.since_ns;
-        if (t.request) t.request->add(possible ? spent_as(t.state) : Spent::Unknown, t.since_ns, now);
+        // A block that ended with a wakeup is added by wakes(), which knows why.
+        const bool explained = possible && t.state == ThreadState::Blocked;
+        if (t.request && !explained)
+            t.request->add(possible ? spent_as(t.state) : Spent::Unknown, t.since_ns, now);
         if (!possible) {
             t.impossible++;
             t.unknown_ns += spent;
@@ -164,7 +181,12 @@ private:
     void leaves_cpu(const autopsy_event &e) {
         ThreadLedger *t = find(e.task);
         if (!t) return;
+        if (t->state == ThreadState::Blocked) stops_waiting(*t);  // its wakeup was lost
         const bool dead = (e.prev_state & AUTOPSY_STATE_DEAD) != 0;
+        if (t->state == ThreadState::Running && !dead && !e.runnable) {
+            t->sleeps_in = e.call;
+            if (waits_for_mutex(e.call)) locks_[e.call.arg0].waiters++;
+        }
         const ThreadState next = dead         ? ThreadState::Gone
                                  : e.runnable ? ThreadState::Runnable
                                               : ThreadState::Blocked;
@@ -180,6 +202,7 @@ private:
     void gets_cpu(const autopsy_event &e) {
         ThreadLedger *t = find(e.other);
         if (!t) return;
+        if (t->state == ThreadState::Blocked) stops_waiting(*t);  // its wakeup was lost
         move(*t, e.time_ns, ThreadState::Running, t->state == ThreadState::Runnable);
         t->turns++;
     }
@@ -190,11 +213,85 @@ private:
         // A thread can be woken just before it falls asleep. It then simply
         // carries on, and its state does not change.
         if (t->state == ThreadState::Blocked) {
+            BlockedOn why = explain(*t, e);
+            if (t->request && e.time_ns >= t->since_ns) t->request->add_blocked(std::move(why));
             move(*t, e.time_ns, ThreadState::Runnable, true);
             t->woken = true;
         } else {
             t->redundant_wakeups++;
         }
+    }
+
+    Other other(const autopsy_task &who) const {
+        const auto it = current_.find(who.tid);
+        return {ours(who) && it != current_.end() ? threads_[it->second].inner_tid : 0, who.comm};
+    }
+
+    // Why was this thread blocked? Called when it is woken, because the waker
+    // is half of the evidence.
+    BlockedOn explain(ThreadLedger &t, const autopsy_event &wakeup) {
+        BlockedOn b;
+        b.call = t.sleeps_in.number;
+        b.begin_ns = t.since_ns;
+        b.end_ns = wakeup.time_ns;
+        if (b.call == SYS_nanosleep || b.call == SYS_clock_nanosleep) {
+            b.kind = BlockedOn::Kind::Timer;
+        } else if (waits_for_mutex(t.sleeps_in)) {
+            b.kind = BlockedOn::Kind::Lock;
+            b.address = t.sleeps_in.arg0;
+            explain_lock(t, wakeup, b);
+        } else if (b.call == SYS_futex) {
+            b.kind = BlockedOn::Kind::Signal;
+            b.address = t.sleeps_in.arg0;
+            // Name the waker only if it was waking this very address. If not,
+            // the wait timed out and "the waker" is a bystander (bugs.md, B15).
+            if (wakes_address(wakeup.call, b.address)) b.woken_by = other(wakeup.other);
+        } else {
+            b.kind = b.call == AUTOPSY_NO_CALL ? BlockedOn::Kind::NoCall : BlockedOn::Kind::Call;
+        }
+        return b;
+    }
+
+    // Who held the lock while this thread waited?
+    //
+    // As long as somebody waits for a mutex, every unlock wakes a waiter. So
+    // the wakeups of all its waiters, not just this thread's own, show every
+    // change of hands: whoever did the waking held the lock until then.
+    // Blaming only this thread's own waker would be wrong in a queue: that is
+    // the thread just ahead of it, which may have held the lock for an instant.
+    void explain_lock(ThreadLedger &t, const autopsy_event &wakeup, BlockedOn &b) {
+        Lock &lock = locks_[b.address];
+        if (unlocks_mutex(wakeup.call, b.address))
+            lock.releases.push_back({other(wakeup.other), wakeup.time_ns});
+        if (lock.releases.size() >= lock.trim_at) trim(b.address, lock);
+        std::uint64_t from = b.begin_ns;
+        for (const Release &r : lock.releases) {
+            if (r.time_ns <= from) continue;
+            b.held.push_back({r.by, from, r.time_ns});
+            from = r.time_ns;
+        }
+        if (from < b.end_ns) b.held.push_back({{}, from, b.end_ns});  // nobody can be named
+        stops_waiting(t);
+    }
+
+    // A lock that always has a waiter would collect releases for ever. Drop those
+    // from before the oldest wait that is still going on.
+    void trim(std::uint64_t address, Lock &lock) {
+        std::uint64_t oldest = UINT64_MAX;
+        for (const ThreadLedger &t : threads_)
+            if (t.state == ThreadState::Blocked && waits_for_mutex(t.sleeps_in) && t.sleeps_in.arg0 == address)
+                oldest = std::min(oldest, t.since_ns);
+        std::erase_if(lock.releases, [oldest](const Release &r) { return r.time_ns <= oldest; });
+        lock.trim_at = std::max<std::size_t>(1024, 2 * lock.releases.size());
+    }
+
+    // Forget a lock as soon as nobody waits for it, to save memory. Its old
+    // releases are no longer needed: the next wait starts after all of them.
+    void stops_waiting(ThreadLedger &t) {
+        if (!waits_for_mutex(t.sleeps_in)) return;
+        const auto it = locks_.find(t.sleeps_in.arg0);
+        if (it != locks_.end() && --it->second.waiters == 0) locks_.erase(it);
+        t.sleeps_in = {};
     }
 
     void exits(const autopsy_event &e) {
@@ -240,6 +337,7 @@ private:
             slow.incomplete = e.lost_so_far != r.lost_before;
             slow.inconsistent = t->impossible != r.impossible_before;
             slow.intervals = std::move(r.intervals);
+            slow.blocks = std::move(r.blocks);
             slow_requests_.push_back(std::move(slow));
         }
         t->request.reset();
@@ -252,6 +350,7 @@ private:
 
     std::uint32_t tgid_;
     std::uint64_t slow_ns_;
+    std::unordered_map<std::uint64_t, Lock> locks_;  // by address
     std::vector<RequestLedger> slow_requests_;
     std::uint64_t requests_ = 0, broken_requests_ = 0;
     std::vector<ThreadLedger> threads_;                         // in order of appearance

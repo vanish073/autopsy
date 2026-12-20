@@ -56,6 +56,7 @@ int main() {
     p.print(e);
     e = event(EV_SWITCH, 3, b, idle);
     e.prev_state = 0x2001;  // interruptible plus a flag the kernel adds
+    e.call.number = 35;     // nanosleep
     p.print(e);
     p.print(event(EV_WAKEUP, 4, b, idle));
     p.print(event(EV_WAKEUP, 4, b, bash));
@@ -79,7 +80,7 @@ int main() {
     expect(s, "    2       1.000    2  NEW          11  created by our thread 10");
     expect(s, "    3       2.000    2  OFF          10  loses the CPU but still wants to run; CPU goes to our thread 11");
     expect(s, "    3       2.000    2  ON           11  gets the CPU after our thread 10");
-    expect(s, "    4       3.000    2  OFF          11  goes to sleep; CPU goes to idle");
+    expect(s, "    4       3.000    2  OFF          11  goes to sleep in nanosleep; CPU goes to idle");
     expect(s, "woken by an interrupt (that CPU was idle)");
     expect(s, "woken while bash was running");
     expect(s, "waker unknown");

@@ -21,7 +21,7 @@ namespace autopsy {
 
 class ReorderWindow {
 public:
-    static constexpr std::uint64_t kDefaultWindowNs = 50'000'000;  // 50 ms
+    static constexpr std::uint64_t kDefaultWindowNs = 250'000'000;  // 250 ms
 
     explicit ReorderWindow(std::uint64_t window_ns = kDefaultWindowNs) : window_ns_(window_ns) {}
 

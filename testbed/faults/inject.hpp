@@ -1,6 +1,12 @@
 // Faults the server adds to some requests on purpose.
 //
-//   --inject sleep=50ms@1%      sleep 50 ms in 1% of the requests
+//   --inject sleep=50ms@1%      1% of the requests sleep for 50 ms
+//   --inject lock=50ms@1%       every request takes one shared lock for a moment;
+//                               1% of them hold it for 50 ms, so the others queue
+//   --inject signal=50ms@1%     1% wait on a condition variable until a helper
+//                               thread signals it, 50 ms later
+//   --inject timeout=50ms@1%    1% wait on a condition variable that nobody
+//                               signals, and give up after 50 ms
 //
 // Which requests are hit depends only on the request id, so the same ids are
 // hit in every run and anyone can work out which ones they were.

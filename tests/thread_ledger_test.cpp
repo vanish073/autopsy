@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "recording.hpp"
+#include "report.hpp"
 #include "thread_ledger.hpp"
 
 namespace {
@@ -200,6 +201,109 @@ void requests() {
     CHECK(l.broken_requests() == 2 && l.requests() == 0);
 }
 
+autopsy_event sleeps_in(__u64 time, __u32 who, autopsy_call call, __u32 next = 0) {
+    autopsy_event e = sleeps(time, who, next);
+    e.call = call;
+    return e;
+}
+autopsy_event wakes_with(__u64 time, __u32 who, __u32 waker, autopsy_call call) {
+    autopsy_event e = event(EV_WAKEUP, time, who, waker);
+    e.call = call;
+    return e;
+}
+
+void blame() {
+    using Kind = autopsy::BlockedOn::Kind;
+    constexpr __u64 kLock = 0x1000, kElse = 0x2000;
+    const auto call = [](__u32 op, __u64 address, __u32 value, __u32 timeout = 0) {
+        return autopsy_call{SYS_futex, op | FUTEX_PRIVATE_FLAG, address, value, timeout};
+    };
+    const autopsy_call lock = call(FUTEX_WAIT, kLock, 2), unlock = call(FUTEX_WAKE, kLock, 1);
+    const autopsy_call cond = call(FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME, kLock, 0);
+    // Each thread runs on a CPU of its own here.
+    const auto one_wait = [](autopsy_call wait, autopsy_call wake) {
+        return run({exec(0, 900), born(0, 901), gets_cpu(0, 901), starts(5, 900, 1), sleeps_in(10, 900, wait),
+                    wakes_with(60, 900, 901, wake), gets_cpu(61, 900), ends(65, 900, 1), dies(70, 900), dies(71, 901)})
+            .slow_requests()
+            .at(0);
+    };
+
+    autopsy::RequestLedger r = one_wait(lock, unlock);
+    CHECK(r.trusted() && r.blocks.size() == 1 && r.blocks[0].kind == Kind::Lock && r.blocks[0].length_ns() == 50);
+    CHECK(r.blocks[0].held.size() == 1 && r.blocks[0].held[0].holder.name == "t901");
+    CHECK(r.blocked_ns(Kind::Lock) == 50 && spent(r, 9, 1, 50, 0));
+
+    // Woken by somebody who was doing something else: no holder is named.
+    for (const autopsy_call &other : {call(FUTEX_WAKE, kElse, 1), call(FUTEX_WAIT, kLock, 2), autopsy_call{SYS_read, 0, 0, 0, 0},
+                                      autopsy_call{AUTOPSY_NO_CALL, 0, 0, 0, 0}}) {
+        r = one_wait(lock, other);
+        CHECK(r.blocks.at(0).kind == Kind::Lock && r.blocks[0].held.size() == 1 && r.blocks[0].held[0].holder.name.empty());
+    }
+    // A condition variable is never "held by" anyone; a timeout names nobody.
+    r = one_wait(cond, unlock);
+    CHECK(r.blocks.at(0).kind == Kind::Signal && r.blocks[0].held.empty() && r.blocks[0].woken_by.name == "t901");
+    r = one_wait(cond, {AUTOPSY_NO_CALL, 0, 0, 0, 0});
+    CHECK(r.blocks.at(0).kind == Kind::Signal && r.blocks[0].woken_by.name.empty());
+    // Plain futex waits that are not a mutex: another value, or a timeout.
+    CHECK(one_wait(call(FUTEX_WAIT, kLock, 1), unlock).blocks.at(0).kind == Kind::Signal);
+    CHECK(one_wait(call(FUTEX_WAIT, kLock, 2, 1), unlock).blocks.at(0).kind == Kind::Signal);
+    CHECK(one_wait({SYS_clock_nanosleep, 0, 0, 0, 0}, {AUTOPSY_NO_CALL, 0, 0, 0, 0}).blocks.at(0).kind == Kind::Timer);
+    CHECK(one_wait({SYS_recvfrom, 0, 0, 0, 0}, {AUTOPSY_NO_CALL, 0, 0, 0, 0}).blocks.at(0).kind == Kind::Call);
+    CHECK(one_wait({AUTOPSY_NO_CALL, 0, 0, 0, 0}, {AUTOPSY_NO_CALL, 0, 0, 0, 0}).blocks.at(0).kind == Kind::NoCall);
+
+    // A queue. 901 holds the lock from the start until 100. 900 (from 10) and
+    // 902 (from 20) wait. 900 gets it at 100 and lets go at 103, waking 902.
+    // 902 waited 80 for 901 and only 3 for 900, although 900 woke it.
+    const auto l = run({exec(0, 900), born(0, 901), gets_cpu(0, 901), born(0, 902), gets_cpu(0, 902), starts(1, 900, 1),
+                        starts(1, 902, 2), sleeps_in(10, 900, lock), sleeps_in(20, 902, lock),
+                        wakes_with(100, 900, 901, unlock), gets_cpu(101, 900), wakes_with(103, 902, 900, unlock),
+                        gets_cpu(104, 902), ends(105, 900, 1), ends(110, 902, 2),
+                        // Later the lock is free again; old history must not leak in.
+                        starts(200, 902, 3), sleeps_in(210, 902, lock), wakes_with(250, 902, 900, unlock),
+                        gets_cpu(251, 902), ends(252, 902, 3), dies(300, 900), dies(300, 901), dies(300, 902)});
+    CHECK(l.impossible() == 0 && l.slow_requests().size() == 3);
+    const auto &queue = l.slow_requests().at(1).blocks.at(0).held;
+    CHECK(l.slow_requests()[1].id == 2 && queue.size() == 2);
+    CHECK(queue.at(0).holder.name == "t901" && queue[0].begin_ns == 20 && queue[0].end_ns == 100);
+    CHECK(queue.at(1).holder.name == "t900" && queue[1].begin_ns == 100 && queue[1].end_ns == 103);
+    const auto &later = l.slow_requests().at(2).blocks.at(0).held;
+    CHECK(later.size() == 1 && later[0].holder.name == "t900" && later[0].begin_ns == 210);
+
+    // 5,000 changes of hands while one thread waits throughout: all of them
+    // must still be there at the end, although the history is trimmed.
+    std::vector<autopsy_event> events = {exec(0, 900), born(0, 901), gets_cpu(0, 901), born(0, 902), gets_cpu(0, 902),
+                                         starts(1, 902, 7), sleeps_in(5, 902, lock)};
+    __u64 now = 10;
+    for (int i = 0; i < 5000; i++, now += 10) {
+        events.push_back(sleeps_in(now, 900, lock));
+        events.push_back(wakes_with(now + 8, 900, 901, unlock));
+        events.push_back(gets_cpu(now + 9, 900));
+    }
+    for (const autopsy_event &e : {wakes_with(now, 902, 900, unlock), gets_cpu(now + 1, 902), ends(now + 2, 902, 7),
+                                   dies(now + 3, 900), dies(now + 3, 901), dies(now + 3, 902)})
+        events.push_back(e);
+    const auto many = run(events);
+    CHECK(many.slow_requests().at(0).blocks.at(0).held.size() == 5001 && many.slow_requests()[0].trusted());
+}
+
+// The comparison with the kernel: what it accepts, and what it must not.
+void kernel_check() {
+    const auto agrees = [](__u64 cpu, __u64 runnable, __u64 after_wakeup, __u64 kernel_cpu, __u64 kernel_runnable) {
+        autopsy::ThreadLedger t;
+        t.on_cpu_ns = cpu, t.runnable_ns = runnable, t.after_wakeup_ns = after_wakeup;
+        t.kernel_on_cpu_ns = kernel_cpu, t.kernel_runnable_ns = kernel_runnable;
+        return autopsy::check_thread(t, false);
+    };
+    CHECK(agrees(100'000, 5'000, 0, 100'000, 5'000));
+    CHECK(agrees(95'000, 5'000, 5'000, 100'000, 0));       // the kernel's habit (B19)
+    CHECK(agrees(95'000, 5'000, 4'900, 100'000, 0));       // the same, 0.1% past it
+    CHECK(!agrees(95'000, 5'000, 3'000, 100'000, 0));      // 2% more than the habit explains
+    CHECK(!agrees(95'000, 5'000, 0, 100'000, 0));          // not explained at all
+    CHECK(!agrees(100'000, 0, 5'000, 95'000, 5'000));      // the habit, but the wrong way round
+    CHECK(!agrees(93'000, 5'000, 5'000, 100'000, 0));      // 2% of the time is missing
+    CHECK(!agrees(97'000, 5'000, 5'000, 100'000, 0));      // 2% too much
+}
+
 void recordings() {
     char path[] = "/tmp/autopsy-test-XXXXXX";
     close(mkstemp(path));
@@ -234,6 +338,8 @@ int main() {
     harmless_oddities();
     impossible_sequences();
     requests();
+    blame();
+    kernel_check();
     recordings();
     if (failures == 0) std::puts("thread_ledger_test: ok");
     return failures == 0 ? 0 : 1;
