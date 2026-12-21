@@ -43,6 +43,21 @@ found out, is part of the record.
 | B31 | A growing list froze the collector for up to 355 ms, and events were lost | ours | fixed | 2026-12-20, Shift 10 |
 | B32 | Lock blame, counted per stretch, falls below 95% on a busy machine | ours | accepted | 2026-12-20, Shift 10 |
 | B33 | The fsync fault's stopwatch left out a wait for the disk | ours | fixed | 2026-12-20, Shift 10 |
+| B34 | Waits outside a system call are not always for the disk | ours | fixed | 2026-12-20, Shift 11 |
+| B35 | The disk check had to guess how long a thread waited for a CPU | ours | fixed | 2026-12-20, Shift 11 |
+| B36 | Waiting on many sockets at once is not recognised as network | ours | open | 2026-12-20, Shift 11 |
+| B37 | The check against the kernel failed, but the kernel's clock was old | env | fixed | 2026-12-20, Shift 12 |
+| B38 | The load generator gave up before the server was up | ours | fixed | 2026-12-20, Shift 11 |
+| B39 | Other programs' resent packets were counted as ours | ours | fixed | 2026-12-20, Shift 11 |
+| B40 | The server read its clocks one after another, and could lose the CPU in between | ours | fixed | 2026-12-20, Shift 11 |
+| B41 | The server stopped counting resends before its connections were closed | ours | fixed | 2026-12-20, Shift 11 |
+| B42 | The kernel's waiting time can be too short for a thread that is moved | env | open | 2026-12-20, Shift 12 |
+| B43 | The slow test disk could not be removed | env | mitigated | 2026-12-20, Shift 12 |
+| B44 | One stalled run stopped the whole accuracy test | ours | fixed | 2026-12-20, Shift 12 |
+| B45 | Waits for the memory map hit requests without a page fault | ours | accepted | 2026-12-20, Shift 12 |
+| B46 | The kernel refused to load the faster probes: one bit read directly | ours | fixed | 2026-12-21, Shift 13 |
+| B47 | This table stopped at B33; the entries after it had no row | ours | fixed | 2026-12-21, Shift 13 |
+| B48 | Above about 250,000 events a second the collector's analysis falls behind | ours | open | 2026-12-21, Shift 13 |
 
 ---
 
@@ -207,6 +222,7 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Improved in Shift 7:** the probes read the clock only after reserving buffer space, which takes time when several CPUs do it at once. They now read it first. In three alternating pairs of runs on the testbed server the median error fell from 1.4–2.3 to 0.8–1.4 µs per turn, and under `storm` the worst thread went from 1.04% to 0.35%.
 - **What is left:** 1 to 2.5 µs per turn, depending on how fast the machine happens to run. A server thread runs only about 0.3 ms per turn, so it can still land near 1% on a noisy machine.
 - **To do:** revisit in Shift 13, with the overhead work.
+- **Shift 13:** the probes got faster (direct reads, notes kept with each thread), and the gap shrank with them. The helper thread of the `signal` test was 0.16 to 0.40 ms short in Shift 12, and is now 0.07 to 0.12 ms short. That is still a little over 1% of its 5 ms, so it still disagrees. The cause is still not proven.
 
 ## B21 — The first requests look up to 1.2 ms longer than they were
 
@@ -360,11 +376,12 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **What is known:** this thread was moved to another CPU three times while it waited. The kernel then stops counting on one CPU and starts again on the other, each with its own clock, so a gap is possible. Not proven.
 - **Effect:** such a run still says DISAGREES for one thread.
 
-## B43 — The slow test disk could not be removed (fix not tried yet)
+## B43 — The slow test disk could not be removed (mitigated)
 
 - **Symptom:** at the end of the full accuracy test the slow disk was unmounted but its device stayed: "Device or resource busy".
 - **Cause:** `wsl-pro-service`, a service of Ubuntu on WSL, started while the disk was mounted and got its own copy of the list of mounted disks. `/proc/<pid>/mountinfo` shows it was the only one. The kernel keeps the device as long as that copy exists.
 - **Fix:** `slow_disk.sh down` waits up to 3 minutes for such a service to end, and the accuracy test reports a failed cleanup instead of hiding it behind a good result.
+- **Shift 13:** `slow_disk.sh down` then removed the leftover disk at once, with nothing left behind. The service had probably let go of it by itself in the meantime, so the waiting is still not proven to help.
 
 ## B44 — One stalled run stopped the whole accuracy test (fixed)
 
@@ -377,3 +394,22 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Symptom:** the page-fault test has the lowest accuracy, 98.5% in its worst run. Of 160 ms of differences in all five runs, 146 ms are in six requests that had no fault injected.
 - **Cause:** these waited outside a system call without the disk flag: B34, the memory map that all threads share. The requests with the fault throw pages out of memory, which changes that map, so it is most likely a side effect of the fault on its neighbours. It was not checked for these six.
 - **Decision:** it stays counted as an error. The waiting is real, but the server has no stopwatch for it.
+
+## B46 — The kernel refused to load the faster probes: one bit read directly (fixed)
+
+- **Symptom:** after the probes were changed to read kernel data directly (Shift 13), loading failed: "struct task_struct doesn't have field at offset 2348". Autopsy stopped with "load failed: Invalid argument"; nothing was recorded.
+- **Cause:** the flag "waits for the disk" (`in_iowait`) is a single bit, packed with others into one word. Reading it directly made the compiler read the whole word at an address that is not the start of any field, and the kernel's checker allows only reads of whole fields.
+- **Fix:** that one read uses `BPF_CORE_READ_BITFIELD` again, which reads the word properly and cuts out the bit. Every other direct read was accepted.
+- **Lesson:** a probe change is not finished until the kernel has loaded it; compiling proves nothing about that. The smoke runs (`pattern solo` and `contend`) now come first, before any measuring.
+
+## B47 — This table stopped at B33; the entries after it had no row (fixed)
+
+- **Symptom:** B34 to B45 were written up below, but the table at the top ended at B33, so anyone reading only the table missed twelve issues, three of them still open.
+- **Fix:** the rows were added. Each shift's check now includes comparing the table with the entries.
+
+## B48 — Above about 250,000 events a second the collector's analysis falls behind (open)
+
+- **Symptom:** `storm 4 2000` usually gives about 460,000 events and loses none. Once, the storm program ran three times faster, and 1,105,558 events were lost. With 8 pairs of storm threads (600,000 to 900,000 events a second) every run loses some.
+- **Where:** always in the collector's queue, between the thread that empties the kernel's buffer and the thread that analyses. The kernel's buffer lost 3,825 once, otherwise nothing. So the analysis is the slowest step, not the probes or the buffer. That is also why one buffer per CPU did not help (Shift 13).
+- **Effect:** the run is marked INCOMPLETE, as it should be. The watched program is not slowed: Autopsy runs on its own CPUs.
+- **Next step, not done:** find out with a profiler where the analysis spends its time. The sorting step keeps every event of the last 250 ms, 136 bytes each, in a heap; that is the first suspect.

@@ -51,7 +51,7 @@ function(bpf_object name source)
   set(skel ${GEN_DIR}/${name}.skel.h)
   add_custom_command(
     OUTPUT ${obj}
-    COMMAND ${CLANG} -g -O2 -target bpf -D__TARGET_ARCH_x86 -Wall
+    COMMAND ${CLANG} -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -Wall
             -I${GEN_DIR} -I${CMAKE_SOURCE_DIR}/bpf
             -c ${CMAKE_SOURCE_DIR}/${source} -o ${obj}
     # -g is needed so clang emits BTF, but it also emits DWARF debug info,
@@ -92,6 +92,9 @@ target_include_directories(clockcheck PRIVATE common)
 # Preflight for benchmarks: is Windows taking CPUs away?
 add_executable(pausecheck tools/pausecheck.cpp)
 target_link_libraries(pausecheck PRIVATE Threads::Threads)
+
+add_executable(probecost tools/probecost.cpp)
+target_link_libraries(probecost PRIVATE PkgConfig::LIBBPF)
 
 # ---- Shift 2: the scheduler probes and the collector -----------------------
 bpf_object(autopsy_bpf bpf/autopsy.bpf.c)

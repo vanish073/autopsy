@@ -250,6 +250,14 @@ The probes do not wake the collector for each event; that can push the watched
 thread off its CPU, which is a new event, and so on (bugs.md, B25). The collector
 empties the buffer every 20 ms, and is called only if it is a quarter full.
 
+What the probes cost was measured and cut in Shift 13 (docs/notes/shift-13.md).
+They read kernel fields directly wherever the verifier knows the pointer's type,
+and use `bpf_probe_read_kernel` only for tables of pointers. What they remember
+about a thread between events (its waker, the CPU it queues for) is kept in task
+storage on the thread itself, not in hash tables shared by all CPUs. Request
+markers should start with a `nop`: the kernel skips it, where most other first
+instructions cost a second trap.
+
 If `bpf_ringbuf_reserve` fails, the event is gone. The probe increments a
 global drop counter. The kernel can also skip a probe that would interrupt
 itself; `recursion_misses` counts those. `REQ_START` and `REQ_END` events carry the counter's
@@ -266,9 +274,10 @@ many, refine with per-CPU sequence numbers later.
 - **Reader thread**: polls the ring buffer, copies records into an SPSC queue.
 - **Aggregator thread**: pops from the queue and does all the thinking.
 
-One ring buffer, one reader, one queue to begin with. Sharding into several
-ring buffers with several readers is a Shift 13 experiment, done only if
-measurement shows the single path is the bottleneck.
+One ring buffer, one reader, one queue. One ring buffer per CPU was tried in
+Shift 13 and measured: the probes were no faster, and at the highest event rates
+more was lost. All losses happen in the queue, because the aggregator is the
+slowest step (bugs.md, B48), so the single buffer stays.
 
 The SPSC queue is a fixed-capacity ring of trivially copyable records with two
 atomic indices on separate cache lines. If it is full the reader counts a drop

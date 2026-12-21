@@ -29,18 +29,22 @@ struct {
 	__uint(max_entries, 4 * 1024 * 1024);  // bytes; a power of two
 } events SEC(".maps");
 
-// Sleeping thread -> who is waking it. Filled by sched_waking, emptied by
-// sched_wakeup a moment later.
-struct waker_note {
-	struct autopsy_task task;
-	struct autopsy_call call;
+// What we remember about each of our threads. The kernel keeps it with the thread
+// itself, so finding it takes no search, and CPUs never fight over a shared table.
+struct thread_note {
+	// Who is waking it. Filled by sched_waking, used by sched_wakeup a moment later.
+	struct autopsy_task waker;
+	struct autopsy_call waker_call;
+	__u32 has_waker;
+	// Where it waits for a CPU: the CPU's number plus 1, or 0 if it does not wait.
+	__u32 queued_on;
 };
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
-	__type(key, __u32);
-	__type(value, struct waker_note);
-} wakers SEC(".maps");
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);  // the kernel insists
+	__type(key, int);
+	__type(value, struct thread_note);
+} threads SEC(".maps");
 
 // The TCP connections our threads have waited on. A packet is sent again from a
 // timer, while some unrelated thread is running, so the connection is the only
@@ -52,15 +56,9 @@ struct {
 	__type(value, __u8);
 } connections SEC(".maps");
 
-// Which of our threads wait for a CPU, and how many per CPU. While one waits,
-// every switch on that CPU is of interest: it shows who was served instead.
+// How many of our threads wait for each CPU. While one waits, every switch on that
+// CPU is of interest: it shows who was served instead.
 #define MAX_CPUS 512  // a power of two
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
-	__type(key, __u32);    // thread
-	__type(value, __u32);  // CPU
-} queued SEC(".maps");
 __u32 queue_length[MAX_CPUS];
 __u32 paused[MAX_CPUS];  // how many of our control groups are paused there
 
@@ -76,55 +74,76 @@ struct {
 __u32 groups_version;
 
 // ---- helpers ---------------------------------------------------------------
+// The kernel's structures are read directly, like ordinary memory, wherever the
+// verifier knows the type of a pointer: that is one instruction. (A bad address
+// then reads as 0.) bpf_probe_read_kernel() is a whole function call each time; it
+// is left for tables of pointers, where the verifier loses track. This tells it
+// what such a pointer points to.
+extern void *bpf_rdonly_cast(const void *object, __u32 type) __ksym;
+#define KNOWN_AS(type, pointer) ((type *)bpf_rdonly_cast(pointer, bpf_core_type_id_kernel(type)))
+
 static __always_inline bool is_target(struct task_struct *task)
 {
 	// The idle threads have tgid 0, so "not started yet" must not match 0.
 	return target_tgid && task->tgid == target_tgid;
 }
 
+// A name is 16 bytes, filled up with zeros: two reads.
+static __always_inline void copy_name(char *out, struct task_struct *task)
+{
+	((__u64 *)out)[0] = ((__u64 *)task->comm)[0];
+	((__u64 *)out)[1] = ((__u64 *)task->comm)[1];
+}
+
 static __always_inline void describe(struct autopsy_task *out, struct task_struct *task)
 {
 	out->tid = task->pid;  // the kernel calls a thread id "pid"
 	out->tgid = task->tgid;
-	bpf_probe_read_kernel_str(out->comm, sizeof(out->comm), task->comm);
+	copy_name(out->comm, task);
 }
 
-static __always_inline void joins_queue(__u32 tid, __u32 cpu)
+static __always_inline struct thread_note *note_of(struct task_struct *task)
 {
-	// Fails if it is there already: it was woken twice.
-	if (bpf_map_update_elem(&queued, &tid, &cpu, BPF_NOEXIST) == 0)
+	return bpf_task_storage_get(&threads, task, NULL, 0);
+}
+
+// For a new thread: makes the note. All the others only look it up, which cannot fail.
+static __always_inline struct thread_note *new_note(struct task_struct *task)
+{
+	struct thread_note *note =
+		bpf_task_storage_get(&threads, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+
+	if (!note)
+		__sync_fetch_and_add(&dropped, 1);  // makes the run INCOMPLETE
+	return note;
+}
+
+static __always_inline void joins_queue(struct thread_note *note, __u32 cpu)
+{
+	// It may be there already: it was woken twice.
+	if (note && __sync_val_compare_and_swap(&note->queued_on, 0, cpu + 1) == 0)
 		__sync_fetch_and_add(&queue_length[cpu & (MAX_CPUS - 1)], 1);
 }
 
-static __always_inline void leaves_queue(__u32 tid)
+static __always_inline void leaves_queue(struct thread_note *note)
 {
-	__u32 *cpu = bpf_map_lookup_elem(&queued, &tid);
+	__u32 cpu;
 
-	if (!cpu)
+	if (!note || !note->queued_on)
 		return;
-	__sync_fetch_and_add(&queue_length[*cpu & (MAX_CPUS - 1)], -1);
-	bpf_map_delete_elem(&queued, &tid);
+	cpu = __sync_lock_test_and_set(&note->queued_on, 0);
+	if (cpu)
+		__sync_fetch_and_add(&queue_length[(cpu - 1) & (MAX_CPUS - 1)], -1);
 }
 
 // Who has `cpu` right now? Each control group has one queue per CPU, and each of
 // those points to the CPU's main queue, which knows.
 static __always_inline void describe_running(struct autopsy_event *e, struct cfs_rq *queue)
 {
-	struct task_struct *running = BPF_CORE_READ(queue, rq, curr);
+	struct rq *main_queue = queue->rq;
 
-	e->queue_cpu = BPF_CORE_READ(queue, rq, cpu);
-	e->running.tid = BPF_CORE_READ(running, pid);
-	e->running.tgid = BPF_CORE_READ(running, tgid);
-	BPF_CORE_READ_STR_INTO(&e->running.comm, running, comm);
-}
-static __always_inline void describe_queue(struct autopsy_event *e, struct task_struct *task,
-					   __u32 cpu)
-{
-	struct cfs_rq **queues = BPF_CORE_READ(task, sched_task_group, cfs_rq);
-	struct cfs_rq *queue = NULL;
-
-	bpf_probe_read_kernel(&queue, sizeof(queue), &queues[cpu]);
-	describe_running(e, queue);
+	e->queue_cpu = main_queue->cpu;
+	describe(&e->running, main_queue->curr);
 }
 
 #define PF_KTHREAD 0x00200000
@@ -151,15 +170,15 @@ static __always_inline void describe_call(struct autopsy_call *out, struct task_
 static __always_inline void describe_socket(struct autopsy_peer *out, struct sock *sk)
 {
 	out->socket = (__u64)sk;
-	out->family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	out->family = sk->__sk_common.skc_family;
 	if (out->family != 2 /* AF_INET */ && out->family != 10 /* AF_INET6 */)
 		return;
-	out->port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	out->port = bpf_ntohs(sk->__sk_common.skc_dport);
 	if (out->family == 2)
-		out->address = BPF_CORE_READ(sk, __sk_common.skc_daddr);
-	out->is_tcp = BPF_CORE_READ(sk, sk_protocol) == 6 /* IPPROTO_TCP */;
+		out->address = sk->__sk_common.skc_daddr;
+	out->is_tcp = sk->sk_protocol == 6 /* IPPROTO_TCP */;
 	if (out->is_tcp)
-		out->resends = BPF_CORE_READ((struct tcp_sock *)sk, total_retrans);
+		out->resends = KNOWN_AS(struct tcp_sock, sk)->total_retrans;
 }
 
 // If `task` sleeps in a call that works on one socket, say which. The call's
@@ -169,9 +188,7 @@ static __always_inline void describe_peer(struct autopsy_peer *out, struct task_
 					  __s32 call, __u64 number)
 {
 	struct fdtable *table;
-	struct file **files;
 	struct file *file = NULL;
-	struct socket *socket;
 	struct sock *sk;
 	__u8 yes = 1;
 	__u64 key;
@@ -186,21 +203,23 @@ static __always_inline void describe_peer(struct autopsy_peer *out, struct task_
 		return;
 	}
 	number = (__u32)number;
-	table = BPF_CORE_READ(task, files, fdt);
-	if (number >= BPF_CORE_READ(table, max_fds))
+	table = task->files->fdt;
+	if (number >= table->max_fds)
 		return;
-	files = BPF_CORE_READ(table, fd);
-	bpf_probe_read_kernel(&file, sizeof(file), &files[number]);
-	if ((BPF_CORE_READ(file, f_inode, i_mode) & 0170000) != 0140000)
+	bpf_probe_read_kernel(&file, sizeof(file), &table->fd[number]);
+	file = KNOWN_AS(struct file, file);
+	if ((file->f_inode->i_mode & 0170000) != 0140000)
 		return;  // not a socket
-	socket = BPF_CORE_READ(file, private_data);
-	sk = BPF_CORE_READ(socket, sk);
+	sk = KNOWN_AS(struct socket, file->private_data)->sk;
 	if (!sk)
 		return;
 	describe_socket(out, sk);
 	if (out->is_tcp) {
 		key = out->socket;
-		bpf_map_update_elem(&connections, &key, &yes, BPF_ANY);
+		// Adding to this kind of map is slow and looking is not, and nearly
+		// always the connection is there already.
+		if (!bpf_map_lookup_elem(&connections, &key))
+			bpf_map_update_elem(&connections, &key, &yes, BPF_ANY);
 	}
 }
 
@@ -289,6 +308,7 @@ int BPF_PROG(on_exec, struct task_struct *task, pid_t old_pid, struct linux_binp
 		return 0;
 	target_tgid = task->tgid;
 	note_groups(task);
+	new_note(task);
 
 	e = new_event(EV_EXEC, now);
 	if (!e)
@@ -308,11 +328,11 @@ int BPF_PROG(on_wakeup_new, struct task_struct *task)
 	if (!is_target(task))
 		return 0;
 	now = bpf_ktime_get_ns();
-	joins_queue(task->pid, task->thread_info.cpu);
+	joins_queue(new_note(task), task->thread_info.cpu);
 	e = new_event(EV_NEW, now);
 	if (!e)
 		return 0;
-	describe_queue(e, task, task->thread_info.cpu);
+	describe_running(e, task->se.cfs_rq);
 	describe(&e->task, task);
 	describe(&e->other, bpf_get_current_task_btf());
 	e->inner_tid = inner_tid(task);
@@ -336,12 +356,14 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 		return 0;
 	now = bpf_ktime_get_ns();
 	if (is_target(prev)) {
-		leaves_queue(prev->pid);  // it was running; clears a stale note
+		struct thread_note *note = note_of(prev);
+
+		leaves_queue(note);  // it was running; clears a stale note
 		if (prev->on_rq)
-			joins_queue(prev->pid, cpu);
+			joins_queue(note, cpu);
 	}
 	if (is_target(next))
-		leaves_queue(next->pid);
+		leaves_queue(note_of(next));
 	e = new_event(EV_SWITCH, now);
 	if (!e)
 		return 0;
@@ -361,7 +383,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 		e->kernel_turns = prev->sched_info.pcount;
 	} else if (!e->runnable) {
 		describe_call(&e->call, prev);
-		e->waits_for_disk = BPF_CORE_READ_BITFIELD(prev, in_iowait);
+		e->waits_for_disk = BPF_CORE_READ_BITFIELD(prev, in_iowait);  // one bit: needs the macro
 		// Not for strangers: their connections are none of our business.
 		if (is_target(prev))
 			describe_peer(&e->peer, prev, e->call.number, e->call.arg0);
@@ -376,17 +398,19 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 SEC("tp_btf/sched_waking")
 int BPF_PROG(on_waking, struct task_struct *task)
 {
-	struct waker_note note = {};
 	struct task_struct *waker;
-	__u32 tid;
+	struct thread_note *note;
 
 	if (!is_target(task))
 		return 0;
-	tid = task->pid;
+	note = note_of(task);
+	if (!note)
+		return 0;
 	waker = bpf_get_current_task_btf();
-	describe(&note.task, waker);
-	describe_call(&note.call, waker);
-	bpf_map_update_elem(&wakers, &tid, &note, BPF_ANY);
+	describe(&note->waker, waker);
+	note->waker_call = (struct autopsy_call){};  // the last one's arguments
+	describe_call(&note->waker_call, waker);
+	note->has_waker = 1;
 	return 0;
 }
 
@@ -395,32 +419,31 @@ int BPF_PROG(on_waking, struct task_struct *task)
 SEC("tp_btf/sched_wakeup")
 int BPF_PROG(on_wakeup, struct task_struct *task)
 {
+	struct thread_note *note;
 	struct autopsy_event *e;
 	__u64 now;
-	struct waker_note *waker;
-	__u32 tid;
 
 	if (!is_target(task))
 		return 0;
 	now = bpf_ktime_get_ns();
-	tid = task->pid;
+	note = note_of(task);
 	// A thread woken just before it fell asleep is still on its CPU.
 	if (!task->on_cpu)
-		joins_queue(tid, task->thread_info.cpu);
+		joins_queue(note, task->thread_info.cpu);
 	e = new_event(EV_WAKEUP, now);
-	waker = bpf_map_lookup_elem(&wakers, &tid);
 	if (e) {
 		describe(&e->task, task);
-		describe_queue(e, task, task->thread_info.cpu);
+		describe_running(e, task->se.cfs_rq);
 		e->kernel_lag_ns = now - task->sched_info.last_queued;
 		e->call.number = AUTOPSY_NO_CALL;
-		if (waker) {
-			e->other = waker->task;
-			e->call = waker->call;
+		if (note && note->has_waker) {
+			e->other = note->waker;
+			e->call = note->waker_call;
 		}
 		send(e);
 	}
-	bpf_map_delete_elem(&wakers, &tid);
+	if (note)
+		note->has_waker = 0;
 	return 0;
 }
 
@@ -430,19 +453,24 @@ int BPF_PROG(on_wakeup, struct task_struct *task)
 SEC("tp_btf/sched_migrate_task")
 int BPF_PROG(on_move, struct task_struct *task, int new_cpu)
 {
+	struct thread_note *note;
+	struct cfs_rq *queue = NULL;
 	struct autopsy_event *e;
 	__u64 now;
 
 	if (!is_target(task) || !task->on_rq || task->on_cpu)
 		return 0;
 	now = bpf_ktime_get_ns();
-	leaves_queue(task->pid);
-	joins_queue(task->pid, new_cpu);
+	note = note_of(task);
+	leaves_queue(note);
+	joins_queue(note, new_cpu);
 	e = new_event(EV_MOVE, now);
 	if (!e)
 		return 0;
 	describe(&e->task, task);
-	describe_queue(e, task, new_cpu);
+	// The thread itself still points to its old queue.
+	bpf_probe_read_kernel(&queue, sizeof(queue), &task->sched_task_group->cfs_rq[new_cpu]);
+	describe_running(e, KNOWN_AS(struct cfs_rq, queue));
 	send(e);
 	return 0;
 }
@@ -453,9 +481,9 @@ int BPF_PROG(on_move, struct task_struct *task, int new_cpu)
 // The threads in it stay "runnable"; they are just not picked.
 static __always_inline void quota_event(__u32 type, struct cfs_rq *queue)
 {
-	__u64 group = (__u64)BPF_CORE_READ(queue, tg);
+	__u64 group = (__u64)queue->tg;
 	__u32 *version = bpf_map_lookup_elem(&groups, &group);
-	__u32 cpu = BPF_CORE_READ(queue, rq, cpu);  // not always the one we run on
+	__u32 cpu = queue->rq->cpu;  // not always the one we run on
 	__u32 *depth = &paused[cpu & (MAX_CPUS - 1)];
 	__u64 now = bpf_ktime_get_ns();
 	struct autopsy_event *e;
@@ -480,7 +508,7 @@ static __always_inline void quota_event(__u32 type, struct cfs_rq *queue)
 SEC("fexit/throttle_cfs_rq")
 int BPF_PROG(on_pause, struct cfs_rq *queue)
 {
-	if (BPF_CORE_READ(queue, throttled))
+	if (queue->throttled)
 		quota_event(EV_PAUSE, queue);
 	return 0;
 }
@@ -489,7 +517,7 @@ int BPF_PROG(on_pause, struct cfs_rq *queue)
 SEC("fentry/unthrottle_cfs_rq")
 int BPF_PROG(on_resume, struct cfs_rq *queue)
 {
-	if (BPF_CORE_READ(queue, throttled))
+	if (queue->throttled)
 		quota_event(EV_RESUME, queue);
 	return 0;
 }

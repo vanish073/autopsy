@@ -54,9 +54,13 @@
 // The two places where Autopsy attaches its request probes. They do nothing.
 //   extern "C"  keeps the name in the program exactly as written here
 //   noipa       the compiler may not inline, copy, or see through them
+//   nop         the first instruction is the one the kernel replaces with a trap, and
+//               then has to carry out itself. A nop it just skips; for most others it
+//               traps a second time.
+//   nocf_check  otherwise the compiler puts another instruction before the nop
 extern "C" {
-[[gnu::noipa, gnu::used]] void request_start(std::uint64_t id) { asm volatile("" : : "r"(id)); }
-[[gnu::noipa, gnu::used]] void request_end(std::uint64_t id) { asm volatile("" : : "r"(id)); }
+[[gnu::noipa, gnu::used, gnu::nocf_check]] void request_start(std::uint64_t id) { asm volatile("nop" : : "r"(id)); }
+[[gnu::noipa, gnu::used, gnu::nocf_check]] void request_end(std::uint64_t id) { asm volatile("nop" : : "r"(id)); }
 }
 
 namespace {
@@ -589,6 +593,11 @@ int main(int argc, char **argv) {
     }
     std::printf("server: %zu requests on %zu connections, %zu with an injected fault, clock skew %+.0f ppm\n",
                 requests, connections.size(), hit, skew);
+    rusage used{};
+    getrusage(RUSAGE_SELF, &used);
+    const auto ms = [](const timeval &t) { return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_usec) / 1e3; };
+    std::printf("server: used %.3f ms of CPU time, %.3f ms of it in the kernel\n", ms(used.ru_utime) + ms(used.ru_stime),
+                ms(used.ru_stime));
     if (const auto after = read_quota_pauses(); after && quota_before && after->periods > quota_before->periods)
         std::printf("server: cpu.stat says: CPU quota used up in %lld periods, paused for %.3f ms\n",
                     after->periods - quota_before->periods, static_cast<double>(after->usec - quota_before->usec) / 1e3);

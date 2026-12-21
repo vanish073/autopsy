@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <sys/resource.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -361,6 +363,11 @@ inline int report(const Recording &recording, const Analysis &analysis, double t
     line("threads whose end was not seen", unfinished);
     line("requests missing a start or end", ledgers.broken_requests());
     line("slow requests not to be trusted", untrusted);
+    rusage used{};
+    getrusage(RUSAGE_SELF, &used);
+    const auto seconds = [](const timeval &t) { return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) / 1e6; };
+    std::printf("(Autopsy's own CPU time: %.1f ms, without what its probes cost the program)\n",
+                1e3 * (seconds(used.ru_utime) + seconds(used.ru_stime)));
     if (analysis.bystanders() > 0)
         std::printf("(%llu of the events are other programs taking turns on a CPU we waited for)\n",
                     static_cast<unsigned long long>(analysis.bystanders()));
