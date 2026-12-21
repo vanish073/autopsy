@@ -7,6 +7,7 @@
 //   -t ms      a request is slow if it took at least this long (default 10)
 //   -c file    write the slow requests as a table (CSV)
 //   -l file    write who is blamed for each wait in them (CSV)
+//   -p file    write them as a trace for the Perfetto UI (ui.perfetto.dev)
 //   -n count   also print the first `count` events
 //   -a         with requests: print the table of all threads too
 //   -o file    save the recording
@@ -44,6 +45,7 @@
 #include "pipeline.hpp"
 #include "recording.hpp"
 #include "report.hpp"
+#include "trace.hpp"
 
 namespace {
 
@@ -147,7 +149,7 @@ int usage(const char *self) {
     std::fprintf(stderr,
                  "usage: sudo %s [options] [-o file] [-b bytes] [-m file] -- program [args...]\n"
                  "       %s [options] -r file\n"
-                 "options: [-t slow_ms] [-c csv_file] [-l csv_file] [-n events] [-a]\n",
+                 "options: [-t slow_ms] [-c csv_file] [-l csv_file] [-p trace_file] [-n events] [-a]\n",
                  self, self);
     return 2;
 }
@@ -301,15 +303,16 @@ int main(int argc, char **argv) {
     long ring_bytes = 0;  // 0 = the size compiled into the probes
     double slow_ms = 10;
     bool slow_given = false, all_threads = false;
-    std::string save_to, replay_from, csv_to, blame_to, markers_in;
+    std::string save_to, replay_from, csv_to, blame_to, trace_to, markers_in;
     int opt;
-    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:l:m:a")) != -1) {
+    while ((opt = getopt(argc, argv, "+n:o:r:b:t:c:l:p:m:a")) != -1) {
         char *end = nullptr;
         switch (opt) {
         case 'o': save_to = optarg; break;
         case 'r': replay_from = optarg; break;
         case 'c': csv_to = optarg; break;
         case 'l': blame_to = optarg; break;
+        case 'p': trace_to = optarg; break;
         case 'm': markers_in = optarg; break;
         case 'a': all_threads = true; break;
         case 'n':
@@ -341,6 +344,12 @@ int main(int argc, char **argv) {
         std::string problem;
         if (!csv_to.empty()) problem = autopsy::write_requests(csv_to, analysis.ledgers());
         if (problem.empty() && !blame_to.empty()) problem = autopsy::write_blame(blame_to, analysis.ledgers());
+        if (problem.empty() && !trace_to.empty()) {
+            // What to call it in the trace: the program with the markers.
+            std::string program = !markers_in.empty() ? markers_in : has_command ? argv[optind] : replay_from;
+            program = program.substr(program.find_last_of('/') + 1);
+            problem = autopsy::write_trace(trace_to, program, analysis.ledgers());
+        }
         if (!problem.empty()) std::fprintf(stderr, "%s\n", problem.c_str());
         return problem.empty() ? status : 1;
     };

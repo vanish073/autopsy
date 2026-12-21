@@ -130,15 +130,28 @@ private:
     std::vector<Cause> list_;
 };
 
+// What a stretch of waiting for a CPU was, in words. The text report and the
+// Perfetto trace both use this, so that they always say the same.
+inline std::string waiting_text(const Waited &w) {
+    switch (w.cause) {
+    case Waited::Cause::Quota: return "paused: the program's CPU quota was used up";
+    case Waited::Cause::Behind: return "waiting for a CPU used by " + thread_name(w.who);
+    default: return "about to run: the CPU was free";
+    }
+}
+
+// The kind of cause, for the summary of all slow requests together.
+inline const char *waiting_kind(const Waited &w) {
+    switch (w.cause) {
+    case Waited::Cause::Quota: return "paused by the CPU quota";
+    case Waited::Cause::Behind: return "waiting for a CPU that another thread had";
+    default: return "waiting for a free CPU to start running";
+    }
+}
+
 inline std::vector<Cause> causes_of_waiting(const RequestLedger &r) {
     Causes causes;
-    for (const Waited &w : r.waits) {
-        switch (w.cause) {
-        case Waited::Cause::Quota: causes.add("paused: the program's CPU quota was used up", w.length_ns()); break;
-        case Waited::Cause::Behind: causes.add("waiting for a CPU used by " + thread_name(w.who), w.length_ns()); break;
-        case Waited::Cause::Free: causes.add("about to run: the CPU was free", w.length_ns()); break;
-        }
-    }
+    for (const Waited &w : r.waits) causes.add(waiting_text(w), w.length_ns());
     return causes.sorted();
 }
 
@@ -147,45 +160,67 @@ inline std::string disk_cause(const BlockedOn &b) {
     return b.device ? "waiting for the disk, " + in : "waiting for the file system, " + in;
 }
 
+// Part of a time asleep, with one cause throughout.
+struct Piece {
+    std::string text;
+    std::uint64_t begin_ns, end_ns;
+    const char *kind = "";
+};
+
+inline const char *blocked_kind(BlockedOn::Kind kind) {
+    switch (kind) {
+    case BlockedOn::Kind::Lock: return "waiting for a lock";
+    case BlockedOn::Kind::Signal: return "waiting for another thread's signal";
+    case BlockedOn::Kind::Timer: return "sleeping because it asked to";
+    case BlockedOn::Kind::Disk: return "waiting for the disk or the file system";
+    case BlockedOn::Kind::Network: return "waiting for the network";
+    case BlockedOn::Kind::PageFault: return "waiting for a page of memory from the disk";
+    case BlockedOn::Kind::Call: return "in other system calls";
+    default: return "asleep outside a system call";
+    }
+}
+
+// What one time asleep was, in words: one piece, or for a lock one per holder.
+// Shared by the text report and the Perfetto trace, like waiting_text().
+inline std::vector<Piece> pieces_of(const RequestLedger &r, const BlockedOn &b) {
+    const char *kind = blocked_kind(b.kind);
+    const auto one = [&b, kind](std::string text) { return std::vector<Piece>{{std::move(text), b.begin_ns, b.end_ns, kind}}; };
+    switch (b.kind) {
+    case BlockedOn::Kind::Lock: {
+        std::vector<Piece> pieces;
+        for (const Held &h : b.held)
+            pieces.push_back({h.holder.name.empty() ? "waiting for a lock, holder not known"
+                                                    : "waiting for a lock held by " + thread_name(h.holder),
+                              h.begin_ns, h.end_ns, kind});
+        return pieces;
+    }
+    case BlockedOn::Kind::Signal:
+        return one(b.woken_by.name.empty() ? "waiting for another thread's signal, until it timed out"
+                                           : "waiting for a signal, which came from " + thread_name(b.woken_by));
+    case BlockedOn::Kind::Timer: return one("sleeping because it asked to (" + call_name(b.call) + ")");
+    case BlockedOn::Kind::Disk: return one(disk_cause(b));
+    case BlockedOn::Kind::Network: {
+        std::uint32_t resends = 0;  // on all waits for this peer, so that they share one line
+        for (const BlockedOn &other : r.blocks)
+            if (other.kind == b.kind && other.peer == b.peer) resends += other.resends;
+        // Not "lost": the answer may have been lost instead, or just been late.
+        return one("waiting for " + b.peer +
+                   (resends == 0   ? ""
+                    : resends == 1 ? "; TCP sent a packet again"
+                                   : "; TCP sent " + std::to_string(resends) + " packets again"));
+    }
+    case BlockedOn::Kind::PageFault: return one("waiting for the disk, to load a page of memory");
+    case BlockedOn::Kind::Call: return one("in the system call " + call_name(b.call));
+    // Seen in practice: it touched memory, and another thread of the program
+    // was changing the memory map at that moment. Not proven each time.
+    default: return one("not in a system call; usually waiting for its turn to use the program's memory map");
+    }
+}
+
 inline std::vector<Cause> causes_of_blocking(const RequestLedger &r) {
     Causes causes;
-    const auto add = [&causes](const std::string &text, std::uint64_t ns) { causes.add(text, ns); };
-    for (const BlockedOn &b : r.blocks) {
-        switch (b.kind) {
-        case BlockedOn::Kind::Lock:
-            for (const Held &h : b.held)
-                add(h.holder.name.empty() ? "waiting for a lock, holder not known"
-                                          : "waiting for a lock held by " + thread_name(h.holder),
-                    h.end_ns - h.begin_ns);
-            break;
-        case BlockedOn::Kind::Signal:
-            add(b.woken_by.name.empty() ? "waiting for another thread's signal, until it timed out"
-                                        : "waiting for a signal, which came from " + thread_name(b.woken_by),
-                b.length_ns());
-            break;
-        case BlockedOn::Kind::Timer: add("sleeping because it asked to (" + call_name(b.call) + ")", b.length_ns()); break;
-        case BlockedOn::Kind::Disk: add(disk_cause(b), b.length_ns()); break;
-        case BlockedOn::Kind::Network: {
-            std::uint32_t resends = 0;  // on all waits for this peer, so that they share one line
-            for (const BlockedOn &other : r.blocks)
-                if (other.kind == b.kind && other.peer == b.peer) resends += other.resends;
-            // Not "lost": the answer may have been lost instead, or just been late.
-            add("waiting for " + b.peer +
-                    (resends == 0   ? ""
-                     : resends == 1 ? "; TCP sent a packet again"
-                                    : "; TCP sent " + std::to_string(resends) + " packets again"),
-                b.length_ns());
-            break;
-        }
-        case BlockedOn::Kind::PageFault: add("waiting for the disk, to load a page of memory", b.length_ns()); break;
-        case BlockedOn::Kind::Call: add("in the system call " + call_name(b.call), b.length_ns()); break;
-        // Seen in practice: it touched memory, and another thread of the program
-        // was changing the memory map at that moment. Not proven each time.
-        case BlockedOn::Kind::NoCall:
-            add("not in a system call; usually waiting for its turn to use the program's memory map", b.length_ns());
-            break;
-        }
-    }
+    for (const BlockedOn &b : r.blocks)
+        for (const Piece &p : pieces_of(r, b)) causes.add(p.text, p.end_ns - p.begin_ns);
     return causes.sorted();
 }
 
@@ -232,6 +267,44 @@ inline void print_request_detail(const RequestLedger &r) {
     std::printf("\n");
 }
 
+// All slow requests together: what kind of thing took their time, biggest first,
+// and under each kind the biggest single cause. The kinds add up to their whole time.
+inline void print_top_causes(const std::vector<RequestLedger> &slow) {
+    struct Kind {
+        std::uint64_t ns = 0;
+        Causes causes;
+    };
+    std::vector<std::pair<std::string, Kind>> kinds;
+    const auto add = [&kinds](const std::string &kind, const std::string &text, std::uint64_t ns) {
+        auto it = std::find_if(kinds.begin(), kinds.end(), [&](const auto &k) { return k.first == kind; });
+        if (it == kinds.end()) it = kinds.insert(kinds.end(), {kind, Kind{}});
+        it->second.ns += ns;
+        it->second.causes.add(text, ns);
+    };
+    std::uint64_t total = 0;
+    for (const RequestLedger &r : slow) {
+        total += r.total_ns();
+        add("running on the CPU", "running on the CPU", r.spent_ns(Spent::OnCpu));
+        for (const BlockedOn &b : r.blocks)
+            for (const Piece &p : pieces_of(r, b)) add(p.kind, p.text, p.end_ns - p.begin_ns);
+        for (const Waited &w : r.waits) add(waiting_kind(w), waiting_text(w), w.length_ns());
+        add("not known", "not known", r.spent_ns(Spent::Unknown));
+    }
+    std::stable_sort(kinds.begin(), kinds.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+    const auto percent = [total](std::uint64_t ns) {
+        return total ? 100.0 * static_cast<double>(ns) / static_cast<double>(total) : 0.0;
+    };
+    std::printf("\nAll %zu slow requests together, %.3f ms; what took their time:\n", slow.size(), ms(total));
+    for (auto &[kind, k] : kinds) {
+        if (k.ns == 0) continue;
+        std::printf("   %10.3f ms  %5.1f%%   %s\n", ms(k.ns), percent(k.ns), kind.c_str());
+        const std::vector<Cause> causes = k.causes.sorted();
+        if (causes.size() > 1 || causes.front().text != kind)
+            std::printf("   %10.3f ms  %5.1f%%      biggest: %s\n", ms(causes.front().ns), percent(causes.front().ns),
+                        causes.front().text.c_str());
+    }
+}
+
 inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
     const std::vector<RequestLedger> &slow = ledgers.slow_requests();
     std::printf("\n%llu requests, %zu of them slow (%g ms or more)\n",
@@ -248,6 +321,7 @@ inline void print_requests(const ThreadLedgers &ledgers, double threshold_ms) {
                     r.incomplete ? "  INCOMPLETE" : "", r.inconsistent || !r.balanced() ? "  INCONSISTENT" : "");
         if (r.total_ns() > slowest->total_ns()) slowest = &r;
     }
+    print_top_causes(slow);
     std::printf("\nThe slowest one in detail:");
     print_request_detail(*slowest);
 }

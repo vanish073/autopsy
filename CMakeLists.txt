@@ -158,6 +158,9 @@ target_link_options(pipeline_test_tsan PRIVATE -fsanitize=thread)
 add_test(NAME pipeline COMMAND pipeline_test)
 add_test(NAME pipeline_tsan COMMAND setarch -R $<TARGET_FILE:pipeline_test_tsan>)
 set_tests_properties(pipeline pipeline_tsan PROPERTIES TIMEOUT 120 ENVIRONMENT TSAN_OPTIONS=halt_on_error=1)
+# Under the race detector this takes 45 s on a quiet machine and 3 minutes on a busy one
+# (bugs.md, B51). The limit is there to stop a hang, not to measure speed.
+set_tests_properties(pipeline_tsan PROPERTIES TIMEOUT 600)
 
 add_test(NAME testbed COMMAND ${CMAKE_SOURCE_DIR}/tests/testbed_test.sh ${CMAKE_BINARY_DIR})
 set_tests_properties(testbed PROPERTIES TIMEOUT 60)

@@ -392,9 +392,15 @@ request means the `REQ_END` was lost: the old one is counted as lost.
 ### 5.7 Outputs
 
 - Text ledger per slow request, with `INCOMPLETE` / `INCONSISTENT` flags.
-- Perfetto: Chrome trace-event JSON, one track per thread, one slice per
-  interval. The Perfetto UI opens this directly; no protobuf needed.
-- Summary: total slow time per cause, across all slow requests.
+- Perfetto: Chrome trace-event JSON, one track per thread. Three levels: the
+  request, its intervals (on CPU, runnable, blocked), and their causes. Times in
+  microseconds with three decimals, counted from the first slow request, so no
+  nanosecond is lost. The Perfetto UI opens this directly; no protobuf needed.
+- Summary: all slow requests together, by kind of cause (a lock, the disk, a
+  CPU another thread had, ...), with the biggest single cause of each kind.
+- The text, the trace and both CSV files get their words from the same functions
+  in `report.hpp`; `tools/check_trace.py` checks that they agree to the
+  nanosecond (Shift 14).
 
 ## 6. The testbed and ground truth
 
@@ -462,13 +468,16 @@ predict by hand.
 ```
 bpf/         autopsy.bpf.c        kernel programs
              events.h             record layout shared by kernel and collector
-collector/   main.cpp             load, attach, start threads
-             spsc_queue.hpp
-             reader.cpp
-             aggregator.cpp       reorder + state machine + retention
-             ledger.cpp  perfetto.cpp
-testbed/     server.cpp  loadgen.cpp  faults/  targets/
-tests/       queue tests, state-machine replay tests (no root needed)
-bench/       accuracy and overhead scripts
-docs/        DESIGN.md  SHIFTS.md  notes/   (one design note per hard part)
+collector/   main.cpp             load, attach, read the ring buffer, start the aggregator
+             spsc_queue.hpp  pipeline.hpp      reader -> queue -> aggregator
+             reorder.hpp  analysis.hpp  thread_ledger.hpp  request_ledger.hpp
+             report.hpp           text report, CSV files, the cause wording
+             trace.hpp            Perfetto trace
+             recording.hpp  event_printer.hpp  syscalls.hpp
+common/      clock_skew.hpp       the clock guard
+testbed/     server.cpp  loadgen.cpp  hog.cpp  protocol.hpp  faults/  targets/
+tests/       queue, pipeline, state-machine and testbed tests (no root needed)
+tools/       accuracy, overhead, event-rate and probe-cost tests; checkers
+warmup/      the first probe (Shift 0)
+docs/        DESIGN.md  SHIFTS.md  notes/   (one note per shift)
 ```

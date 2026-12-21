@@ -58,6 +58,9 @@ found out, is part of the record.
 | B46 | The kernel refused to load the faster probes: one bit read directly | ours | fixed | 2026-12-21, Shift 13 |
 | B47 | This table stopped at B33; the entries after it had no row | ours | fixed | 2026-12-21, Shift 13 |
 | B48 | Above about 250,000 events a second the collector's analysis falls behind | ours | open | 2026-12-21, Shift 13 |
+| B49 | The first trace checker could not see a wrong lock holder | ours | fixed | 2026-12-21, Shift 14 |
+| B50 | DESIGN.md listed files that were never made | ours | fixed | 2026-12-21, Shift 14 |
+| B51 | The race-detector pipeline test ran past its time limit on a busy machine | ours | fixed | 2026-12-21, Shift 14 |
 
 ---
 
@@ -413,3 +416,21 @@ The same run printed seven `'trace' not valid for ... events. Ignoring.` lines. 
 - **Where:** always in the collector's queue, between the thread that empties the kernel's buffer and the thread that analyses. The kernel's buffer lost 3,825 once, otherwise nothing. So the analysis is the slowest step, not the probes or the buffer. That is also why one buffer per CPU did not help (Shift 13).
 - **Effect:** the run is marked INCOMPLETE, as it should be. The watched program is not slowed: Autopsy runs on its own CPUs.
 - **Next step, not done:** find out with a profiler where the analysis spends its time. The sorting step keeps every event of the last 250 ms, 136 bytes each, in a heap; that is the first suspect.
+
+## B49 — The first trace checker could not see a wrong lock holder (fixed)
+
+- **Symptom:** a trace changed on purpose, with one lock holder in one request renamed, passed `tools/check_trace.py` once the summary was grouped by kind of cause.
+- **Cause:** the text report names holders only for the slowest request and, in the summary, the biggest one of each kind. A wrong name anywhere else touched no line the checker compared. Before the grouping it happened to be caught, through the per-holder summary lines.
+- **Fix:** the checker also compares every slice with the blame table (`-l`), which lists every holder, signaller and wait of every slow request, with exact start and end. Four deliberate breakages (a slice 1 ns longer, a wrong holder, a missing state, a wrong kind) are now all caught.
+- **Lesson:** a check that passes on the first try has to be shown failing, once for each thing it claims to check.
+
+## B50 — DESIGN.md listed files that were never made (fixed)
+
+- **Symptom:** its repository layout named `reader.cpp`, `aggregator.cpp`, `ledger.cpp`, `perfetto.cpp` and a `bench/` folder. None exist; the plan changed while building and the layout was never updated.
+- **Fix:** the section was rewritten from the files that are really there.
+
+## B51 — The race-detector pipeline test ran past its time limit on a busy machine (fixed)
+
+- **Symptom:** in the last test run of Shift 14, `pipeline_tsan` was stopped after 121.6 s, with no output. The other 7 tests passed, and the plain `pipeline` test took 25 s instead of 9 s.
+- **Cause:** not the code. The test uses none of the files changed in that shift, and run alone it passed, with no race reported, in 3 minutes. Other programs kept the machine at a load of about 10 on 12 CPUs, and under the race detector this test is slow. Earlier the same day it took 45 s.
+- **Fix:** its limit is now 600 s. The limit exists to stop a test that hangs, not to measure speed.
